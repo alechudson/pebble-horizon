@@ -1,15 +1,20 @@
 {
-  "name": "face-3",
+  "name": "pebble-horizon",
   "author": "Alec Hudson",
   "version": "1.0.0",
   "keywords": ["pebble-app"],
   "private": true,
   "dependencies": {},
   "pebble": {
-    "displayName": "Face 3",
+    "displayName": "Horizon",
     "uuid": "0437c9a8-3b80-41d7-b725-1c7c27225419",
     "sdkVersion": "3",
+    "manifestVersion": 1,
     "enableMultiJS": true,
+    "capabilities": [
+      "location",
+      "configurable"
+    ],
     "targetPlatforms": [
       "aplite",
       "basalt",
@@ -23,7 +28,20 @@
       "watchface": true
     },
     "messageKeys": [
-      "dummy"
+      "WeatherTemp",
+      "WeatherCode",
+      "SunriseMin",
+      "SunsetMin",
+      "PrecipData",
+      "EventCount",
+      "EventTimes",
+      "EventTitles",
+      "ConfigTheme",
+      "ConfigUseCelsius",
+      "ConfigFlickEnabled",
+      "ConfigBtVibe",
+      "ConfigDemoEvents",
+      "RequestRefresh"
     ],
     "resources": {
       "media": []

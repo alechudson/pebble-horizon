@@ -188,6 +188,7 @@ function buildConfigUrl(settings, calStatuses) {
     '  else if(u.indexOf("webcal://")===0)u="https://"+u.slice(9);',
     '  while(/%25[0-9A-Fa-f]{2}/.test(u)){u=u.replace(/%25([0-9A-Fa-f]{2})/g,"%$1");}',
     '  u=u.replace(/\\.ics\\/+$/i,".ics");',
+    '  if(u.indexOf("calendar.google.com/calendar/ical/")!==-1){u=u.replace(/([^\\/])(basic\\.ics)$/i,"$1/$2");}',
     '  return u;',
     '}',
     'function validateIcsSyntax(u){',

@@ -61,6 +61,10 @@ function normalizeCalendarUrl(url) {
   }
   // Strip accidental trailing slash after .ics
   trimmed = trimmed.replace(/\.ics\/+$/i, '.ics');
+  // Heal missing slash before basic.ics on Google Calendar links (mobile copy/paste glitch)
+  if (trimmed.indexOf('calendar.google.com/calendar/ical/') !== -1) {
+    trimmed = trimmed.replace(/([^\/])(basic\.ics)$/i, '$1/$2');
+  }
   return trimmed;
 }
 

@@ -46,14 +46,33 @@ function todayKey(d) {
 
 function normalizeCalendarUrl(url) {
   if (!url) return '';
-  var trimmed = String(url).replace(/^\s+|\s+$/g, '');
+  var trimmed = String(url)
+    .replace(/[\u200B-\u200D\uFEFF\r\n\t]/g, '')
+    .replace(/^\s+|\s+$/g, '')
+    .replace(/(?:%20)+$/i, '');
   if (trimmed.indexOf('webcals://') === 0) {
-    return 'https://' + trimmed.slice('webcals://'.length);
+    trimmed = 'https://' + trimmed.slice('webcals://'.length);
+  } else if (trimmed.indexOf('webcal://') === 0) {
+    trimmed = 'https://' + trimmed.slice('webcal://'.length);
   }
-  if (trimmed.indexOf('webcal://') === 0) {
-    return 'https://' + trimmed.slice('webcal://'.length);
+  // Heal accidental double percent-encoding (e.g. %2540 -> %40)
+  while (/%25[0-9A-Fa-f]{2}/.test(trimmed)) {
+    trimmed = trimmed.replace(/%25([0-9A-Fa-f]{2})/g, '%$1');
   }
+  // Strip accidental trailing slash after .ics
+  trimmed = trimmed.replace(/\.ics\/+$/i, '.ics');
   return trimmed;
+}
+
+function alternateGoogleIcsUrl(url) {
+  if (!url || url.indexOf('calendar.google.com/calendar/ical/') === -1) return null;
+  if (/%40/i.test(url)) {
+    return url.replace(/%40/gi, '@');
+  }
+  if (url.indexOf('@') !== -1) {
+    return url.replace(/@/g, '%40');
+  }
+  return null;
 }
 
 function sanitizeCalendarUrls(list, legacyUrl) {
@@ -391,8 +410,8 @@ function fetchSingleCalendar(url, calIdx, now, fromSave, calCache, done) {
     return;
   }
 
-  function runFetch(attempt) {
-    httpGet(url, function(body) {
+  function runFetch(fetchUrl, attempt, triedAlt) {
+    httpGet(fetchUrl, function(body) {
       if (!body || body.indexOf('BEGIN:VCALENDAR') === -1) {
         console.log('Horizon: ICS response missing BEGIN:VCALENDAR');
         done({
@@ -443,8 +462,18 @@ function fetchSingleCalendar(url, calIdx, now, fromSave, calCache, done) {
       }
     }, function(err, isPermanent) {
       console.log('Horizon: ICS[' + calIdx + '] fetch error (try ' + attempt + '): ' + err);
+      // If Google Calendar returns 404 (often caused by %40 being double-encoded to %2540 by XHR),
+      // retry once with literal '@' (or vice-versa).
+      if (err === 'HTTP 404' && !triedAlt) {
+        var altUrl = alternateGoogleIcsUrl(fetchUrl);
+        if (altUrl && altUrl !== fetchUrl) {
+          console.log('Horizon: ICS[' + calIdx + '] retrying Google 404 with alternate @ encoding');
+          runFetch(altUrl, attempt, true);
+          return;
+        }
+      }
       if (!isPermanent && attempt < 1) {
-        setTimeout(function() { runFetch(attempt + 1); }, 1500);
+        setTimeout(function() { runFetch(fetchUrl, attempt + 1, triedAlt); }, 1500);
         return;
       }
       var cachedEvents = !isPermanent ? getCachedEventsForToday(calCache, url, calIdx, now) : null;
@@ -466,7 +495,7 @@ function fetchSingleCalendar(url, calIdx, now, fromSave, calCache, done) {
     }, 45000);
   }
 
-  runFetch(0);
+  runFetch(url, 0, false);
 }
 
 function mergeEvents(lists, maxEvents) {

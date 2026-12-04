@@ -1,7 +1,7 @@
 {
   "name": "pebble-horizon",
   "author": "Alec Hudson",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "keywords": ["pebble-app"],
   "private": true,
   "dependencies": {},
@@ -9,11 +9,14 @@
     "displayName": "Horizon",
     "uuid": "0437c9a8-3b80-41d7-b725-1c7c27225419",
     "sdkVersion": "3",
-    "manifestVersion": 1,
     "enableMultiJS": true,
     "capabilities": [
       "location",
       "configurable"
+    ],
+    "usesPermissions": [
+      "Location",
+      "Internet"
     ],
     "targetPlatforms": [
       "aplite",

@@ -3,44 +3,88 @@
 #include <stdio.h>
 #include <string.h>
 
-#define STATE_SCHEMA_VERSION 1
+#define STATE_SCHEMA_VERSION 6
+#define WEATHER_STALE_SECONDS (6 * 3600)
 
 static void prv_set_default_settings(HorizonSettings *s) {
   s->version = STATE_SCHEMA_VERSION;
   s->theme = HORIZON_THEME_AUTO_QT;
+  s->palette = HORIZON_PALETTE_HORIZON;
+  s->clock_style = HORIZON_CLOCK_MODERN;
+  s->default_mode = HORIZON_MODE_12H;
+  s->auto_revert = true;
+  s->touch_enabled = true;
+  s->show_steps = true;
+  s->hourly_chime = false;
   s->use_celsius = false;
   s->flick_enabled = true;
   s->bt_vibe = true;
-  s->demo_events = true;
+  s->demo_events = false;
 }
 
 static void prv_set_default_weather(HorizonWeather *w) {
   memset(w, 0, sizeof(*w));
   w->version = STATE_SCHEMA_VERSION;
-  w->temp_c = 18;         // ~64F fallback until phone syncs
-  w->weather_code = 1;    // Mostly clear
+  w->temp_c = 0;
+  w->temp_high_c = 0;
+  w->temp_low_c = 0;
+  w->has_high_low = false;
+  w->weather_code = 1;
   w->has_weather = false;
-  w->sunrise_min = 7 * 60 + 5;   // 07:05
-  w->sunset_min = 17 * 60 + 18;  // 17:18
+  w->sunrise_min = 7 * 60 + 0;
+  w->sunset_min = 18 * 60 + 0;
   w->updated_at = 0;
+  w->day_start = 0;
 }
 
 static void prv_set_default_events(HorizonEvents *e) {
   memset(e, 0, sizeof(*e));
   e->version = STATE_SCHEMA_VERSION;
   e->count = 0;
+  e->is_demo = false;
+  e->day_start = 0;
+}
+
+bool horizon_state_has_fresh_weather(const HorizonState *state, time_t now) {
+  if (!state->weather.has_weather || state->weather.updated_at <= 0) {
+    return false;
+  }
+  time_t age = now - state->weather.updated_at;
+  if (age < -3600 || age > WEATHER_STALE_SECONDS) {
+    return false;
+  }
+  return true;
+}
+
+bool horizon_state_events_valid_today(const HorizonState *state) {
+  if (state->events.count == 0) {
+    return false;
+  }
+  if (state->events.is_demo) {
+    return state->settings.demo_events;
+  }
+  time_t today = time_start_of_today();
+  return state->events.day_start == today;
 }
 
 void horizon_state_apply_demo_preview(HorizonState *state, int now_min) {
-  // Populate tasteful demo schedule & gentle afternoon rain wave only if no real data exists
+  if (!state->settings.demo_events) {
+    if (state->events.is_demo) {
+      prv_set_default_events(&state->events);
+    }
+    return;
+  }
+
+  // Only populate sample rain wave if no real weather is cached
   if (!state->weather.has_weather) {
     memset(state->weather.precip, 0, sizeof(state->weather.precip));
+    state->weather.day_start = time_start_of_today();
     int peak_hour = ((now_min / 60) + 4) % 24;
     if (peak_hour < 2) {
       peak_hour = 18;
     }
     int offsets[5] = {-2, -1, 0, 1, 2};
-    uint8_t vals[5] = {12, 38, 65, 34, 10};
+    uint8_t vals[5] = {15, 42, 68, 36, 12};
     for (int i = 0; i < 5; i++) {
       int h = peak_hour + offsets[i];
       if (h >= 0 && h < HORIZON_PRECIP_HOURS) {
@@ -49,19 +93,37 @@ void horizon_state_apply_demo_preview(HorizonState *state, int now_min) {
     }
   }
 
-  if (state->settings.demo_events && state->events.count == 0) {
+  // Populate dual-calendar sample schedule only when no real events exist for today
+  if (!horizon_state_events_valid_today(state) || state->events.is_demo) {
     int base = (now_min / 15) * 15;
-    state->events.count = 2;
+    state->events.version = STATE_SCHEMA_VERSION;
+    state->events.count = 4;
+    state->events.is_demo = true;
+    state->events.day_start = time_start_of_today();
 
-    // Event 1: Upcoming standup in ~15 minutes (60 min block)
+    // Work calendar (cal 1)
     state->events.items[0].start_min = (uint16_t)(base + 15);
     state->events.items[0].end_min = (uint16_t)(base + 75);
-    snprintf(state->events.items[0].title, HORIZON_EVENT_TITLE_LEN, "STANDUP");
+    state->events.items[0].meta = 1;
+    snprintf(state->events.items[0].title, HORIZON_EVENT_TITLE_LEN, "Standup");
 
-    // Event 2: Later review block (+3.5h)
-    state->events.items[1].start_min = (uint16_t)(base + 210);
-    state->events.items[1].end_min = (uint16_t)(base + 285);
-    snprintf(state->events.items[1].title, HORIZON_EVENT_TITLE_LEN, "DESIGN REV");
+    // Personal calendar (cal 0)
+    state->events.items[1].start_min = (uint16_t)(base + 120);
+    state->events.items[1].end_min = (uint16_t)(base + 180);
+    state->events.items[1].meta = 0;
+    snprintf(state->events.items[1].title, HORIZON_EVENT_TITLE_LEN, "Lunch w/ Sam");
+
+    // Work calendar (cal 1)
+    state->events.items[2].start_min = (uint16_t)(base + 210);
+    state->events.items[2].end_min = (uint16_t)(base + 285);
+    state->events.items[2].meta = 1;
+    snprintf(state->events.items[2].title, HORIZON_EVENT_TITLE_LEN, "Design Review");
+
+    // All-day event (cal 0)
+    state->events.items[3].start_min = 0;
+    state->events.items[3].end_min = 1440;
+    state->events.items[3].meta = HORIZON_EVENT_FLAG_ALLDAY | 0;
+    snprintf(state->events.items[3].title, HORIZON_EVENT_TITLE_LEN, "Release Day");
   }
 }
 
@@ -91,13 +153,20 @@ void horizon_state_init(HorizonState *state) {
     HorizonEvents loaded;
     if (persist_read_data(PERSIST_KEY_EVENTS, &loaded, sizeof(loaded)) == (int)sizeof(loaded) &&
         loaded.version == STATE_SCHEMA_VERSION &&
-        loaded.count <= HORIZON_MAX_EVENTS) {
+        loaded.count <= HORIZON_MAX_EVENTS &&
+        !loaded.is_demo &&
+        loaded.day_start == time_start_of_today()) {
       state->events = loaded;
     }
   }
 
-  state->mode = HORIZON_MODE_12H;
+  if (state->settings.default_mode >= HORIZON_MODE_COUNT) {
+    state->settings.default_mode = HORIZON_MODE_12H;
+  }
+  state->mode = (HorizonMode)state->settings.default_mode;
   state->show_mode_badge = false;
+  state->location_missing = false;
+  state->calendar_error = false;
   state->bt_connected = connection_service_peek_pebble_app_connection();
   state->battery = battery_state_service_peek();
 
@@ -111,7 +180,11 @@ void horizon_state_init(HorizonState *state) {
   struct tm *t = localtime(&now);
   int now_min = t->tm_hour * 60 + t->tm_min;
   horizon_state_apply_demo_preview(state, now_min);
-  horizon_state_refresh_health(state);
+  if (state->mode == HORIZON_MODE_THIRD) {
+    horizon_state_refresh_health_detail(state);
+  } else {
+    horizon_state_refresh_health_summary(state);
+  }
 }
 
 void horizon_state_save_settings(const HorizonState *state) {
@@ -123,10 +196,13 @@ void horizon_state_save_weather(const HorizonState *state) {
 }
 
 void horizon_state_save_events(const HorizonState *state) {
+  if (state->events.is_demo) {
+    return;
+  }
   persist_write_data(PERSIST_KEY_EVENTS, &state->events, sizeof(state->events));
 }
 
-void horizon_state_refresh_health(HorizonState *state) {
+void horizon_state_refresh_health_summary(HorizonState *state) {
 #if defined(PBL_HEALTH)
   time_t now = time(NULL);
   time_t start_of_day = time_start_of_today();
@@ -136,11 +212,21 @@ void horizon_state_refresh_health(HorizonState *state) {
   if (step_mask & HealthServiceAccessibilityMaskAvailable) {
     state->steps_today = (int32_t)health_service_sum_today(HealthMetricStepCount);
   }
+#else
+  (void)state;
+#endif
+}
 
-  // Sample hourly step buckets for today (up to current hour)
+void horizon_state_refresh_health_detail(HorizonState *state) {
+#if defined(PBL_HEALTH)
+  horizon_state_refresh_health_summary(state);
+
+  time_t now = time(NULL);
+  time_t start_of_day = time_start_of_today();
   struct tm *t = localtime(&now);
   int cur_hour = t->tm_hour;
   uint16_t max_h = 200;
+
   for (int h = 0; h < 24; h++) {
     if (h > cur_hour) {
       state->hourly_steps[h] = 0;
@@ -167,7 +253,6 @@ void horizon_state_refresh_health(HorizonState *state) {
   }
   state->max_hourly_steps = max_h;
 
-  // Heart rate if hardware supports it
   HealthServiceAccessibilityMask hr_mask =
       health_service_metric_accessible(HealthMetricHeartRateBPM, now - 600, now);
   if (hr_mask & HealthServiceAccessibilityMaskAvailable) {
@@ -180,85 +265,169 @@ void horizon_state_refresh_health(HorizonState *state) {
 #endif
 }
 
-bool horizon_state_is_dark(const HorizonState *state) {
+bool horizon_state_is_dark(const HorizonState *state, int now_min) {
   if (state->settings.theme == HORIZON_THEME_DARK) {
     return true;
   }
   if (state->settings.theme == HORIZON_THEME_AUTO_QT) {
     return state->quiet_time;
   }
+  if (state->settings.theme == HORIZON_THEME_AUTO_SOLAR) {
+    if (state->weather.sunset_min > state->weather.sunrise_min) {
+      return (now_min < (int)state->weather.sunrise_min ||
+              now_min >= (int)state->weather.sunset_min);
+    }
+    return state->quiet_time;
+  }
   return false;
 }
 
-int horizon_state_display_temp(const HorizonState *state) {
+int horizon_state_convert_temp(const HorizonState *state, int16_t temp_c) {
   if (state->settings.use_celsius) {
-    return (int)state->weather.temp_c;
+    return (int)temp_c;
   }
-  // Rounded integer conversion C -> F
-  int c = (int)state->weather.temp_c;
+  int c = (int)temp_c;
   if (c >= 0) {
     return (c * 9 + 2) / 5 + 32;
   }
   return (c * 9 - 2) / 5 + 32;
 }
 
+int horizon_state_display_temp(const HorizonState *state) {
+  return horizon_state_convert_temp(state, state->weather.temp_c);
+}
+
 uint8_t horizon_state_precip_at_minute(const HorizonState *state, int minute_of_day) {
-  if (minute_of_day < 0) {
-    return state->weather.precip[0];
+  if (state->weather.day_start == 0) {
+    return 0;
   }
-  int h0 = minute_of_day / 60;
-  int rem = minute_of_day % 60;
-  if (h0 >= HORIZON_PRECIP_HOURS - 1) {
+
+  time_t today = time_start_of_today();
+  int32_t day_diff_min = (int32_t)((today - state->weather.day_start) / 60);
+  if (day_diff_min < -60 || day_diff_min >= HORIZON_PRECIP_HOURS * 60) {
+    return 0;
+  }
+
+  int aligned_min = minute_of_day + day_diff_min;
+  if (aligned_min < 0) {
+    return 0;
+  }
+  int h0 = aligned_min / 60;
+  int rem = aligned_min % 60;
+  if (h0 >= HORIZON_PRECIP_HOURS) {
+    return 0;
+  }
+  if (h0 == HORIZON_PRECIP_HOURS - 1) {
     return state->weather.precip[HORIZON_PRECIP_HOURS - 1];
   }
   int p0 = state->weather.precip[h0];
   int p1 = state->weather.precip[h0 + 1];
-  // Smooth cosine easing between hourly points for an organic wave silhouette
   int32_t angle = (rem * (TRIG_MAX_ANGLE / 2)) / 60;
-  int32_t mu = (TRIG_MAX_RATIO - cos_lookup(angle)) / 2;  // 0 .. TRIG_MAX_RATIO
+  int32_t mu = (TRIG_MAX_RATIO - cos_lookup(angle)) / 2;
   return (uint8_t)(p0 + (((p1 - p0) * mu) / TRIG_MAX_RATIO));
 }
 
 const char *horizon_state_weather_label(uint8_t wmo_code) {
-  if (wmo_code == 0) return "CLEAR";
-  if (wmo_code <= 2) return "FAIR";
-  if (wmo_code == 3) return "CLOUDY";
-  if (wmo_code <= 48) return "FOG";
-  if (wmo_code <= 57) return "DRIZZLE";
-  if (wmo_code <= 67) return "RAIN";
-  if (wmo_code <= 77) return "SNOW";
-  if (wmo_code <= 82) return "SHOWERS";
-  if (wmo_code <= 86) return "SNOW";
-  return "STORM";
+  if (wmo_code == 0) return "Clear";
+  if (wmo_code <= 2) return "Fair";
+  if (wmo_code == 3) return "Cloudy";
+  if (wmo_code <= 48) return "Fog";
+  if (wmo_code <= 57) return "Drizzle";
+  if (wmo_code <= 67) return "Rain";
+  if (wmo_code <= 77) return "Snow";
+  if (wmo_code <= 82) return "Showers";
+  if (wmo_code <= 86) return "Snow";
+  return "Storm";
 }
 
 static void prv_format_duration(int mins, char *buf, size_t len) {
   if (mins < 60) {
-    snprintf(buf, len, "%dM", mins);
+    snprintf(buf, len, "%dm", mins);
   } else {
     int h = mins / 60;
     int m = mins % 60;
     if (m == 0) {
-      snprintf(buf, len, "%dH", h);
+      snprintf(buf, len, "%dh", h);
     } else {
-      snprintf(buf, len, "%dH%02d", h, m);
+      snprintf(buf, len, "%dh%02d", h, m);
     }
   }
 }
 
+void horizon_state_format_clock_min(int total_min, char *buf, size_t len) {
+  int m = ((total_min % 1440) + 1440) % 1440;
+  int eh = m / 60;
+  int em = m % 60;
+  if (clock_is_24h_style()) {
+    snprintf(buf, len, "%02d:%02d", eh, em);
+  } else {
+    int h12 = eh % 12;
+    if (h12 == 0) h12 = 12;
+    snprintf(buf, len, "%d:%02d%c", h12, em, eh >= 12 ? 'p' : 'a');
+  }
+}
+
+#if defined(PBL_HEALTH)
+static void prv_format_steps(int32_t steps, char *buf, size_t len) {
+  if (steps >= 1000) {
+    snprintf(buf, len, "%ld,%03ld", (long)(steps / 1000), (long)(steps % 1000));
+  } else {
+    snprintf(buf, len, "%ld", (long)steps);
+  }
+}
+#endif
+
+static int prv_count_overlaps(const HorizonState *state, uint8_t target_idx) {
+  const HorizonEvent *target = &state->events.items[target_idx];
+  int overlaps = 0;
+  for (uint8_t j = 0; j < state->events.count; j++) {
+    if (j == target_idx) continue;
+    const HorizonEvent *other = &state->events.items[j];
+    if (horizon_event_is_allday(other)) continue;
+    if ((int)other->start_min < (int)target->end_min &&
+        (int)other->end_min > (int)target->start_min) {
+      overlaps++;
+    }
+  }
+  return overlaps;
+}
+
 void horizon_state_format_pill(const HorizonState *state, const struct tm *now_tm,
                                char *out_buf, size_t out_size, bool *out_urgent) {
+  time_t now = time(NULL);
   int now_min = now_tm->tm_hour * 60 + now_tm->tm_min;
+  bool fresh_weather = horizon_state_has_fresh_weather(state, now);
+  bool has_events = horizon_state_events_valid_today(state);
   *out_urgent = false;
+
+  // Mode-specific override when user flicked to Agenda mode
+  if (state->mode == HORIZON_MODE_AGENDA) {
+    int upcoming = 0;
+    if (has_events) {
+      for (uint8_t i = 0; i < state->events.count; i++) {
+        const HorizonEvent *ev = &state->events.items[i];
+        if (horizon_event_is_allday(ev) || (int)ev->end_min > now_min) {
+          upcoming++;
+        }
+      }
+    }
+    if (upcoming > 0) {
+      snprintf(out_buf, out_size, "Agenda · %d upcoming", upcoming);
+    } else {
+      snprintf(out_buf, out_size, "Agenda · Clear");
+    }
+    return;
+  }
 
   // Mode-specific override when user flicked to Step Pace mode
 #if defined(PBL_HEALTH)
   if (state->mode == HORIZON_MODE_THIRD) {
+    char stp_buf[12];
+    prv_format_steps(state->steps_today, stp_buf, sizeof(stp_buf));
     if (state->heart_rate > 0) {
-      snprintf(out_buf, out_size, "%ld STP · %ld BPM",
-               (long)state->steps_today, (long)state->heart_rate);
+      snprintf(out_buf, out_size, "%s stp · %ld bpm", stp_buf, (long)state->heart_rate);
     } else {
-      snprintf(out_buf, out_size, "%ld STEPS TODAY", (long)state->steps_today);
+      snprintf(out_buf, out_size, "%s steps today", stp_buf);
     }
     return;
   }
@@ -266,37 +435,57 @@ void horizon_state_format_pill(const HorizonState *state, const struct tm *now_t
 
   // Priority 1: Bluetooth disconnected alert
   if (!state->bt_connected) {
-    snprintf(out_buf, out_size, "BT DISCONNECTED");
+    snprintf(out_buf, out_size, "BT disconnected");
     *out_urgent = true;
     return;
   }
 
-  // Priority 2: Active or imminent calendar event (within 90 min)
-  for (uint8_t i = 0; i < state->events.count; i++) {
-    const HorizonEvent *ev = &state->events.items[i];
-    if (now_min >= (int)ev->start_min && now_min < (int)ev->end_min) {
-      int left = (int)ev->end_min - now_min;
-      char dur[10];
-      prv_format_duration(left, dur, sizeof(dur));
-      snprintf(out_buf, out_size, "%.11s %s LEFT", ev->title, dur);
-      return;
-    }
-    int until = (int)ev->start_min - now_min;
-    if (until > 0 && until <= 90) {
-      char dur[10];
-      prv_format_duration(until, dur, sizeof(dur));
-      snprintf(out_buf, out_size, "%.10s IN %s", ev->title, dur);
-      if (until <= 15) {
-        *out_urgent = true;
+  // Priority 1b: Configured calendar link failed validation/fetch
+  if (state->calendar_error) {
+    snprintf(out_buf, out_size, "Calendar link error");
+    *out_urgent = true;
+    return;
+  }
+
+  // Priority 2: Active or imminent timed calendar event (within 90 min)
+  if (has_events) {
+    for (uint8_t i = 0; i < state->events.count; i++) {
+      const HorizonEvent *ev = &state->events.items[i];
+      if (horizon_event_is_allday(ev)) continue;
+      if (now_min >= (int)ev->start_min && now_min < (int)ev->end_min) {
+        int left = (int)ev->end_min - now_min;
+        int ov = prv_count_overlaps(state, i);
+        char dur[10];
+        prv_format_duration(left, dur, sizeof(dur));
+        if (ov > 0) {
+          snprintf(out_buf, out_size, "%.11s +%d · %s", ev->title, ov, dur);
+        } else {
+          snprintf(out_buf, out_size, "%.15s · %s", ev->title, dur);
+        }
+        return;
       }
-      return;
+      int until = (int)ev->start_min - now_min;
+      if (until > 0 && until <= 90) {
+        int ov = prv_count_overlaps(state, i);
+        char dur[10];
+        prv_format_duration(until, dur, sizeof(dur));
+        if (ov > 0) {
+          snprintf(out_buf, out_size, "%.10s +%d in %s", ev->title, ov, dur);
+        } else {
+          snprintf(out_buf, out_size, "%.14s in %s", ev->title, dur);
+        }
+        if (until <= 15) {
+          *out_urgent = true;
+        }
+        return;
+      }
     }
   }
 
   // Priority 3: Imminent rain (>= 40% within next 3 hours)
   int cur_p = horizon_state_precip_at_minute(state, now_min);
   if (cur_p >= 45) {
-    snprintf(out_buf, out_size, "RAIN NOW · %d%%", cur_p);
+    snprintf(out_buf, out_size, "Rain now · %d%%", cur_p);
     return;
   }
   for (int dt = 15; dt <= 180; dt += 15) {
@@ -304,49 +493,87 @@ void horizon_state_format_pill(const HorizonState *state, const struct tm *now_t
     if (p >= 40) {
       char dur[10];
       prv_format_duration(dt, dur, sizeof(dur));
-      snprintf(out_buf, out_size, "RAIN IN %s · %d%%", dur, p);
+      snprintf(out_buf, out_size, "Rain in %s · %d%%", dur, p);
       return;
     }
   }
 
-  // Priority 4: Next event later today
-  for (uint8_t i = 0; i < state->events.count; i++) {
-    const HorizonEvent *ev = &state->events.items[i];
-    if ((int)ev->start_min > now_min && (int)ev->start_min < 24 * 60) {
-      int eh = (ev->start_min / 60) % 24;
-      int em = ev->start_min % 60;
-      if (clock_is_24h_style()) {
-        snprintf(out_buf, out_size, "%02d:%02d %.11s", eh, em, ev->title);
-      } else {
-        int h12 = eh % 12;
-        if (h12 == 0) h12 = 12;
-        snprintf(out_buf, out_size, "%d:%02d%c %.10s",
-                 h12, em, eh >= 12 ? 'P' : 'A', ev->title);
+  // Priority 4: Next timed event later today
+  if (has_events) {
+    for (uint8_t i = 0; i < state->events.count; i++) {
+      const HorizonEvent *ev = &state->events.items[i];
+      if (horizon_event_is_allday(ev)) continue;
+      if ((int)ev->start_min > now_min && (int)ev->start_min < 24 * 60) {
+        int ov = prv_count_overlaps(state, i);
+        char tbuf[8];
+        horizon_state_format_clock_min((int)ev->start_min, tbuf, sizeof(tbuf));
+        if (ov > 0) {
+          snprintf(out_buf, out_size, "%s %.12s +%d", tbuf, ev->title, ov);
+        } else {
+          snprintf(out_buf, out_size, "%s %.16s", tbuf, ev->title);
+        }
+        return;
       }
-      return;
+    }
+    // Priority 4b: All-day event today (birthday, travel, holiday)
+    for (uint8_t i = 0; i < state->events.count; i++) {
+      const HorizonEvent *ev = &state->events.items[i];
+      if (horizon_event_is_allday(ev)) {
+        snprintf(out_buf, out_size, "Today · %.15s", ev->title);
+        return;
+      }
     }
   }
 
-  // Priority 5: Upcoming sunset / sunrise milestone within 3h
+  // Priority 5: Location missing prompt
+  if (!fresh_weather && state->location_missing) {
+    snprintf(out_buf, out_size, "Set city in settings");
+    return;
+  }
+
+  // Priority 6: Upcoming sunset or sunrise milestone within 3h
   int until_sunset = (int)state->weather.sunset_min - now_min;
   if (until_sunset > 0 && until_sunset <= 180) {
     char dur[10];
     prv_format_duration(until_sunset, dur, sizeof(dur));
-    snprintf(out_buf, out_size, "SUNSET IN %s", dur);
+    snprintf(out_buf, out_size, "Sunset in %s", dur);
+    return;
+  }
+  int until_sunrise = (int)state->weather.sunrise_min - now_min;
+  if (until_sunrise > 0 && until_sunrise <= 180) {
+    char dur[10];
+    prv_format_duration(until_sunrise, dur, sizeof(dur));
+    snprintf(out_buf, out_size, "Sunrise in %s", dur);
     return;
   }
 
-  // Fallback: Weather + steps (if health available)
+  // Fallback: Weather + steps or next solar milestone
 #if defined(PBL_HEALTH)
   if (state->steps_today > 0) {
-    snprintf(out_buf, out_size, "%s · %ld STP",
-             horizon_state_weather_label(state->weather.weather_code),
-             (long)state->steps_today);
+    char stp_buf[12];
+    prv_format_steps(state->steps_today, stp_buf, sizeof(stp_buf));
+    if (fresh_weather) {
+      snprintf(out_buf, out_size, "%s · %s stp",
+               horizon_state_weather_label(state->weather.weather_code), stp_buf);
+    } else {
+      snprintf(out_buf, out_size, "%s steps today", stp_buf);
+    }
     return;
   }
 #endif
-  snprintf(out_buf, out_size, "%s · SUN %02d:%02d",
-           horizon_state_weather_label(state->weather.weather_code),
-           (state->weather.sunset_min / 60) % 24,
-           state->weather.sunset_min % 60);
+
+  if (fresh_weather) {
+    char sun_buf[8];
+    bool before_sunset = (now_min < (int)state->weather.sunset_min);
+    horizon_state_format_clock_min(
+        before_sunset ? state->weather.sunset_min : state->weather.sunrise_min,
+        sun_buf, sizeof(sun_buf));
+    snprintf(out_buf, out_size, "%s · %s %s",
+             horizon_state_weather_label(state->weather.weather_code),
+             before_sunset ? "Set" : "Rise",
+             sun_buf);
+    return;
+  }
+
+  snprintf(out_buf, out_size, "Syncing weather...");
 }

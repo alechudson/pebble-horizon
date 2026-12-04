@@ -29,22 +29,41 @@
     },
     "messageKeys": [
       "WeatherTemp",
+      "WeatherHigh",
+      "WeatherLow",
       "WeatherCode",
       "SunriseMin",
       "SunsetMin",
       "PrecipData",
       "EventCount",
       "EventTimes",
+      "EventMeta",
       "EventTitles",
       "ConfigTheme",
+      "ConfigPalette",
+      "ConfigClockStyle",
+      "ConfigDefaultMode",
+      "ConfigAutoRevert",
+      "ConfigTouchEnabled",
+      "ConfigShowSteps",
+      "ConfigHourlyChime",
       "ConfigUseCelsius",
       "ConfigFlickEnabled",
       "ConfigBtVibe",
       "ConfigDemoEvents",
-      "RequestRefresh"
+      "RequestRefresh",
+      "LocationMissing",
+      "CalendarError"
     ],
     "resources": {
-      "media": []
+      "media": [
+        {
+          "type": "png",
+          "name": "IMAGE_MENU_ICON",
+          "file": "images/menu_icon.png",
+          "menuIcon": true
+        }
+      ]
     }
   }
 }

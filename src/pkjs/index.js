@@ -226,11 +226,6 @@ function httpGet(url, onOk, onErr, timeoutMs) {
   var xhr = new XMLHttpRequest();
   xhr.open('GET', url, true);
   xhr.timeout = timeoutMs || 15000;
-  try {
-    xhr.setRequestHeader('Cache-Control', 'no-cache');
-  } catch (e) {
-    // Some WebViews disallow setting Cache-Control; safe to ignore
-  }
   xhr.onload = function() {
     if (xhr.status >= 200 && xhr.status < 300) {
       onOk(xhr.responseText);

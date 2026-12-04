@@ -602,9 +602,10 @@ static void prv_draw_horizon_meta(GContext *ctx, const HorizonState *state,
 
   // Top-right corner: Next sunrise or sunset time with tiny crisp vector horizon glyph
   if (state->weather.sunset_min > state->weather.sunrise_min) {
-    bool before_sunset = (now_min < (int)state->weather.sunset_min);
-    int target_min = before_sunset ? (int)state->weather.sunset_min
-                                   : (int)state->weather.sunrise_min;
+    bool show_sunset = (now_min >= (int)state->weather.sunrise_min &&
+                        now_min < (int)state->weather.sunset_min);
+    int target_min = show_sunset ? (int)state->weather.sunset_min
+                                 : (int)state->weather.sunrise_min;
     char sbuf[8];
     horizon_state_format_clock_min(target_min, sbuf, sizeof(sbuf));
 
@@ -627,7 +628,7 @@ static void prv_draw_horizon_meta(GContext *ctx, const HorizonState *state,
       graphics_context_set_fill_color(ctx, pal->sun_marker);
       graphics_fill_circle(ctx, GPoint(gx, gy - 2), 1);
       graphics_context_set_stroke_color(ctx, pal->muted);
-      graphics_draw_pixel(ctx, GPoint(gx, before_sunset ? (gy + 2) : (gy - 4)));
+      graphics_draw_pixel(ctx, GPoint(gx, show_sunset ? (gy + 2) : (gy - 4)));
     }
   }
 }
@@ -900,7 +901,7 @@ static void prv_draw_agenda_ribbon(GContext *ctx, const HorizonState *state,
 static void prv_draw_step_pace_ribbon(GContext *ctx, const HorizonState *state,
                                       const HorizonPalette *pal,
                                       int plot_x, int plot_w, int plot_top, int axis_y,
-                                      int cur_hour, GFont label_font) {
+                                      int cur_hour, GFont label_font, bool is_round) {
   int max_h = (axis_y - plot_top) - 6;
   uint16_t peak = state->max_hourly_steps;
   if (peak < 200) peak = 200;
@@ -936,6 +937,8 @@ static void prv_draw_step_pace_ribbon(GContext *ctx, const HorizonState *state,
   int marks[4] = {0, 6, 12, 18};
   for (int i = 0; i < 4; i++) {
     int h = marks[i];
+    // Skip far-left 00 label on round bezels so it never clips against the circular edge
+    if (is_round && h == 0) continue;
     int tx = ox + h * bar_step + bar_step / 2;
     graphics_draw_line(ctx, GPoint(tx, axis_y), GPoint(tx, axis_y + 4));
     char lbl[6];
@@ -1148,7 +1151,7 @@ void horizon_draw_watchface(GContext *ctx, Layer *layer, const HorizonState *sta
 #else
   bool draw_steps = false;
 #endif
-  bool show_left_badge = (!draw_agenda &&
+  bool show_left_badge = (!draw_agenda && !draw_steps &&
       (state->mode != (HorizonMode)state->settings.default_mode || state->show_mode_badge));
 
   if (draw_agenda) {
@@ -1157,7 +1160,7 @@ void horizon_draw_watchface(GContext *ctx, Layer *layer, const HorizonState *sta
                            now_min, is_large, is_round);
   } else if (draw_steps) {
     prv_draw_step_pace_ribbon(ctx, state, &pal, plot_x, plot_w, plot_top, axis_y,
-                              t->tm_hour, label_font);
+                              t->tm_hour, label_font, is_round);
   } else {
     int meta_headroom = is_large ? 18 : 15;
     int arc_top = plot_top + meta_headroom;

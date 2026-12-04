@@ -6,6 +6,10 @@
 #define STATE_SCHEMA_VERSION 6
 #define WEATHER_STALE_SECONDS (6 * 3600)
 
+_Static_assert(sizeof(HorizonSettings) <= PERSIST_DATA_MAX_LENGTH, "HorizonSettings exceeds persist limit");
+_Static_assert(sizeof(HorizonWeather) <= PERSIST_DATA_MAX_LENGTH, "HorizonWeather exceeds persist limit");
+_Static_assert(sizeof(HorizonEvents) <= PERSIST_DATA_MAX_LENGTH, "HorizonEvents exceeds persist limit");
+
 static void prv_set_default_settings(HorizonSettings *s) {
   s->version = STATE_SCHEMA_VERSION;
   s->theme = HORIZON_THEME_AUTO_QT;
@@ -377,6 +381,19 @@ static void prv_format_steps(int32_t steps, char *buf, size_t len) {
 }
 #endif
 
+static int prv_utf8_prefix_len(const char *s, size_t max_bytes) {
+  size_t len = strlen(s);
+  if (len <= max_bytes) {
+    return (int)len;
+  }
+  size_t cut = max_bytes;
+  // Back up if cut lands on a UTF-8 continuation byte (10xxxxxx) or splits a multi-byte sequence
+  while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) {
+    cut--;
+  }
+  return (int)cut;
+}
+
 static int prv_count_overlaps(const HorizonState *state, uint8_t target_idx) {
   const HorizonEvent *target = &state->events.items[target_idx];
   int overlaps = 0;
@@ -458,9 +475,11 @@ void horizon_state_format_pill(const HorizonState *state, const struct tm *now_t
         char dur[10];
         prv_format_duration(left, dur, sizeof(dur));
         if (ov > 0) {
-          snprintf(out_buf, out_size, "%.11s +%d · %s", ev->title, ov, dur);
+          int n = prv_utf8_prefix_len(ev->title, 11);
+          snprintf(out_buf, out_size, "%.*s +%d · %s", n, ev->title, ov, dur);
         } else {
-          snprintf(out_buf, out_size, "%.15s · %s", ev->title, dur);
+          int n = prv_utf8_prefix_len(ev->title, 15);
+          snprintf(out_buf, out_size, "%.*s · %s", n, ev->title, dur);
         }
         return;
       }
@@ -470,9 +489,11 @@ void horizon_state_format_pill(const HorizonState *state, const struct tm *now_t
         char dur[10];
         prv_format_duration(until, dur, sizeof(dur));
         if (ov > 0) {
-          snprintf(out_buf, out_size, "%.10s +%d in %s", ev->title, ov, dur);
+          int n = prv_utf8_prefix_len(ev->title, 10);
+          snprintf(out_buf, out_size, "%.*s +%d in %s", n, ev->title, ov, dur);
         } else {
-          snprintf(out_buf, out_size, "%.14s in %s", ev->title, dur);
+          int n = prv_utf8_prefix_len(ev->title, 14);
+          snprintf(out_buf, out_size, "%.*s in %s", n, ev->title, dur);
         }
         if (until <= 15) {
           *out_urgent = true;
@@ -508,9 +529,11 @@ void horizon_state_format_pill(const HorizonState *state, const struct tm *now_t
         char tbuf[8];
         horizon_state_format_clock_min((int)ev->start_min, tbuf, sizeof(tbuf));
         if (ov > 0) {
-          snprintf(out_buf, out_size, "%s %.12s +%d", tbuf, ev->title, ov);
+          int n = prv_utf8_prefix_len(ev->title, 12);
+          snprintf(out_buf, out_size, "%s %.*s +%d", tbuf, n, ev->title, ov);
         } else {
-          snprintf(out_buf, out_size, "%s %.16s", tbuf, ev->title);
+          int n = prv_utf8_prefix_len(ev->title, 16);
+          snprintf(out_buf, out_size, "%s %.*s", tbuf, n, ev->title);
         }
         return;
       }
@@ -519,7 +542,8 @@ void horizon_state_format_pill(const HorizonState *state, const struct tm *now_t
     for (uint8_t i = 0; i < state->events.count; i++) {
       const HorizonEvent *ev = &state->events.items[i];
       if (horizon_event_is_allday(ev)) {
-        snprintf(out_buf, out_size, "Today · %.15s", ev->title);
+        int n = prv_utf8_prefix_len(ev->title, 15);
+        snprintf(out_buf, out_size, "Today · %.*s", n, ev->title);
         return;
       }
     }
@@ -564,13 +588,14 @@ void horizon_state_format_pill(const HorizonState *state, const struct tm *now_t
 
   if (fresh_weather) {
     char sun_buf[8];
-    bool before_sunset = (now_min < (int)state->weather.sunset_min);
+    bool show_sunset = (now_min >= (int)state->weather.sunrise_min &&
+                        now_min < (int)state->weather.sunset_min);
     horizon_state_format_clock_min(
-        before_sunset ? state->weather.sunset_min : state->weather.sunrise_min,
+        show_sunset ? state->weather.sunset_min : state->weather.sunrise_min,
         sun_buf, sizeof(sun_buf));
     snprintf(out_buf, out_size, "%s · %s %s",
              horizon_state_weather_label(state->weather.weather_code),
-             before_sunset ? "Set" : "Rise",
+             show_sunset ? "Set" : "Rise",
              sun_buf);
     return;
   }

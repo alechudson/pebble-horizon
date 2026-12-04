@@ -120,8 +120,12 @@ function loadSettings() {
   } catch (e) {
     console.log('Horizon: settings load fallback: ' + e);
   }
+  var prevJson = JSON.stringify(out.icsUrls || []);
   out.icsUrls = sanitizeCalendarUrls(out.icsUrls, out.icsUrl);
   out.icsUrl = out.icsUrls.length > 0 ? out.icsUrls[0] : '';
+  if (prevJson !== JSON.stringify(out.icsUrls) && out.icsUrls.length > 0) {
+    saveSettings(out);
+  }
   return out;
 }
 
@@ -312,25 +316,31 @@ function flushAppMessageQueue() {
   msgInFlight = true;
 
   function attemptSend(tries) {
-    Pebble.sendAppMessage(
-      payload,
-      function() {
-        console.log('Horizon: synced to watch');
-        msgInFlight = false;
-        flushAppMessageQueue();
-      },
-      function(e) {
-        console.log('Horizon: AppMessage failed (try ' + tries + '): ' + JSON.stringify(e));
-        if (tries < RETRY_DELAYS_MS.length) {
-          setTimeout(function() {
-            attemptSend(tries + 1);
-          }, RETRY_DELAYS_MS[tries]);
-        } else {
+    try {
+      Pebble.sendAppMessage(
+        payload,
+        function() {
+          console.log('Horizon: synced to watch');
           msgInFlight = false;
           flushAppMessageQueue();
+        },
+        function(e) {
+          console.log('Horizon: AppMessage failed (try ' + tries + '): ' + JSON.stringify(e));
+          if (tries < RETRY_DELAYS_MS.length) {
+            setTimeout(function() {
+              attemptSend(tries + 1);
+            }, RETRY_DELAYS_MS[tries]);
+          } else {
+            msgInFlight = false;
+            flushAppMessageQueue();
+          }
         }
-      }
-    );
+      );
+    } catch (err) {
+      console.log('Horizon: AppMessage threw: ' + err);
+      msgInFlight = false;
+      flushAppMessageQueue();
+    }
   }
 
   attemptSend(0);
@@ -601,19 +611,41 @@ function resolveCoords(settings, cb) {
   }
 
   if (navigator && navigator.geolocation) {
-    navigator.geolocation.getCurrentPosition(
-      function(pos) {
-        var lat = pos.coords.latitude.toFixed(4);
-        var lon = pos.coords.longitude.toFixed(4);
-        saveCachedGps(lat, lon);
-        cb(lat, lon);
-      },
-      function(err) {
-        console.log('Horizon: GPS error (' + (err && err.code) + '), trying fallback');
+    var settled = false;
+    var guard = setTimeout(function() {
+      if (settled) return;
+      settled = true;
+      console.log('Horizon: GPS callback timed out, trying fallback');
+      fallback();
+    }, 12000);
+
+    try {
+      navigator.geolocation.getCurrentPosition(
+        function(pos) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(guard);
+          var lat = pos.coords.latitude.toFixed(4);
+          var lon = pos.coords.longitude.toFixed(4);
+          saveCachedGps(lat, lon);
+          cb(lat, lon);
+        },
+        function(err) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(guard);
+          console.log('Horizon: GPS error (' + (err && err.code) + '), trying fallback');
+          fallback();
+        },
+        { timeout: 10000, maximumAge: 1800000 }
+      );
+    } catch (e) {
+      if (!settled) {
+        settled = true;
+        clearTimeout(guard);
         fallback();
-      },
-      { timeout: 10000, maximumAge: 1800000 }
-    );
+      }
+    }
   } else {
     fallback();
   }

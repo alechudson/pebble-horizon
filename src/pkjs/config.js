@@ -89,6 +89,17 @@ function buildConfigUrl(settings, calStatuses) {
     '.pal.active{border-color:var(--accent);}',
     '.pal-dots{display:flex;gap:5px;}',
     '.pal-dots i{display:block;width:13px;height:13px;border-radius:50%;border:1px solid rgba(128,128,128,.35);}',
+    '.clk-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:4px;}',
+    '.clk{display:flex;flex-direction:column;align-items:center;gap:5px;padding:11px 6px 9px;border-radius:10px;border:2px solid var(--border);background:var(--input);color:var(--ink);transition:border-color .15s,background .15s,color .15s;}',
+    '.clk.light-prev{background:#ffffff;color:#111317;}',
+    '.clk.dark-prev{background:#111317;color:#f4f4f6;}',
+    '.clk.active{border-color:var(--accent);}',
+    '.clk-sample{height:28px;display:flex;align-items:center;justify-content:center;line-height:1;}',
+    '.clk-modern{font-size:24px;font-weight:800;letter-spacing:-.04em;}',
+    '.clk-thin{font-size:25px;font-weight:200;letter-spacing:.01em;font-family:-apple-system,"Helvetica Neue",Roboto,sans-serif;}',
+    '.clk-pill{width:42px;height:5px;border-radius:999px;background:#000055;opacity:.9;}',
+    '.clk-name{font-size:12px;font-weight:600;margin-top:1px;}',
+    '.clk-sub{font-size:10px;opacity:.6;font-weight:500;}',
     'input.sw{appearance:none;-webkit-appearance:none;width:44px;height:26px;flex:0 0 44px;border-radius:999px;background:var(--border);position:relative;cursor:pointer;transition:background .15s;}',
     'input.sw:after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;transition:transform .15s;box-shadow:0 1px 3px rgba(0,0,0,.25);}',
     'input.sw:checked{background:var(--accent);}',
@@ -127,12 +138,30 @@ function buildConfigUrl(settings, calStatuses) {
     '<label class="fld">Color Theme (Color Pebbles)</label>',
     '<div class="pal-grid" id="palGrid">' + swHtml.join('') + '</div>',
     '<div class="hint">Every color theme includes hand-tuned Light Paper &amp; Dark Night palettes.</div>',
-    '<label class="fld" for="clockStyle">Clock Style</label>',
-    '<select id="clockStyle">',
-    '<option value="0"' + (clockStyle === 0 ? ' selected' : '') + '>Bold Modern (Default)</option>',
-    '<option value="1"' + (clockStyle === 1 ? ' selected' : '') + '>Thin Editorial (Bitham Light)</option>',
-    '<option value="2"' + (clockStyle === 2 ? ' selected' : '') + '>Classic Pebble (LECO)</option>',
-    '</select>',
+    '<label class="fld">Clock Typeface</label>',
+    '<div class="clk-grid" id="clkGrid">',
+    '<button type="button" class="clk' + (clockStyle === 0 ? ' active' : '') + '" data-clk="0">' +
+      '<span class="clk-sample clk-modern">10:10</span>' +
+      '<span class="clk-pill"></span>' +
+      '<span class="clk-name">Modern</span>' +
+      '<span class="clk-sub">Bold Sans</span></button>',
+    '<button type="button" class="clk' + (clockStyle === 1 ? ' active' : '') + '" data-clk="1">' +
+      '<span class="clk-sample clk-thin">10:10</span>' +
+      '<span class="clk-pill"></span>' +
+      '<span class="clk-name">Editorial</span>' +
+      '<span class="clk-sub">Bitham Light</span></button>',
+    '<button type="button" class="clk' + (clockStyle === 2 ? ' active' : '') + '" data-clk="2">' +
+      '<span class="clk-sample"><svg viewBox="0 0 76 26" width="66" height="22" fill="currentColor" aria-hidden="true">' +
+      '<rect x="0" y="2" width="9" height="5"/><rect x="4" y="2" width="5" height="22"/>' +
+      '<rect x="14" y="2" width="16" height="5"/><rect x="14" y="19" width="16" height="5"/><rect x="14" y="2" width="5" height="22"/><rect x="25" y="2" width="5" height="22"/>' +
+      '<rect x="35" y="6" width="5" height="5"/><rect x="35" y="15" width="5" height="5"/>' +
+      '<rect x="45" y="2" width="9" height="5"/><rect x="49" y="2" width="5" height="22"/>' +
+      '<rect x="59" y="2" width="16" height="5"/><rect x="59" y="19" width="16" height="5"/><rect x="59" y="2" width="5" height="22"/><rect x="70" y="2" width="5" height="22"/>' +
+      '</svg></span>' +
+      '<span class="clk-pill"></span>' +
+      '<span class="clk-name">Classic</span>' +
+      '<span class="clk-sub">Pebble LECO</span></button>',
+    '</div>',
     '</div>',
 
     '<div class="card"><h2>Behavior &amp; Controls</h2>',
@@ -178,6 +207,7 @@ function buildConfigUrl(settings, calStatuses) {
 
     '<script>',
     'var selectedPal=' + palette + ';',
+    'var selectedClk=' + clockStyle + ';',
     'var MAX_CALS=4;',
     'var initUrls=' + escapeJsonScript(urls) + ';',
     'var initStatuses=' + escapeJsonScript(statuses) + ';',
@@ -232,12 +262,22 @@ function buildConfigUrl(settings, calStatuses) {
     'function refreshSwatches(){',
     '  var isDark=document.getElementById("theme").value==="1";',
     '  var btns=document.querySelectorAll(".pal");',
+    '  var activePillCol=isDark?"#555555":"#000055";',
     '  for(var i=0;i<btns.length;i++){',
     '    var b=btns[i];',
     '    var cols=(isDark?b.getAttribute("data-d"):b.getAttribute("data-l")).split(",");',
     '    var dots=b.querySelectorAll("i");',
     '    for(var j=0;j<dots.length&&j<cols.length;j++){dots[j].style.background=cols[j];}',
     '    if(isDark){b.classList.add("dark-prev");}else{b.classList.remove("dark-prev");}',
+    '    if(parseInt(b.getAttribute("data-pal"),10)===selectedPal&&cols.length){activePillCol=cols[0];}',
+    '  }',
+    '  var clks=document.querySelectorAll(".clk");',
+    '  for(var c=0;c<clks.length;c++){',
+    '    var cb=clks[c];',
+    '    cb.classList.remove("dark-prev","light-prev");',
+    '    cb.classList.add(isDark?"dark-prev":"light-prev");',
+    '    var pill=cb.querySelector(".clk-pill");',
+    '    if(pill){pill.style.background=activePillCol;}',
     '  }',
     '}',
     'document.getElementById("theme").onchange=refreshSwatches;',
@@ -248,8 +288,17 @@ function buildConfigUrl(settings, calStatuses) {
     '    selectedPal=parseInt(btn.getAttribute("data-pal"),10)||0;',
     '    for(var q=0;q<palBtns.length;q++){palBtns[q].classList.remove("active");}',
     '    btn.classList.add("active");',
+    '    refreshSwatches();',
     '  };',
     '})(palBtns[p]);}',
+    'var clkBtns=document.querySelectorAll(".clk");',
+    'for(var ck=0;ck<clkBtns.length;ck++){(function(btn){',
+    '  btn.onclick=function(){',
+    '    selectedClk=parseInt(btn.getAttribute("data-clk"),10)||0;',
+    '    for(var cq=0;cq<clkBtns.length;cq++){clkBtns[cq].classList.remove("active");}',
+    '    btn.classList.add("active");',
+    '  };',
+    '})(clkBtns[ck]);}',
     'function selectCity(r){',
     '  var label=r.name+(r.admin1?", "+r.admin1:"")+(r.country_code?" ("+r.country_code+")":"");',
     '  document.getElementById("citySearch").value=label;',
@@ -318,7 +367,7 @@ function buildConfigUrl(settings, calStatuses) {
     '  var cfg={',
     '    theme:parseInt(document.getElementById("theme").value,10),',
     '    palette:selectedPal,',
-    '    clockStyle:parseInt(document.getElementById("clockStyle").value,10)||0,',
+    '    clockStyle:selectedClk,',
     '    defaultMode:parseInt(document.getElementById("defaultMode").value,10)||0,',
     '    autoRevert:document.getElementById("autoRevert").checked,',
     '    touchEnabled:document.getElementById("touchEnabled").checked,',

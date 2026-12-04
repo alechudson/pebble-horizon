@@ -5,6 +5,7 @@ var configPage = require('./config');
 var STORAGE_KEY = 'horizon_settings_v1';
 var LAST_GPS_KEY = 'horizon_last_gps_v1';
 var CAL_STATUS_KEY = 'horizon_cal_status_v2';
+var CAL_CACHE_KEY = 'horizon_cal_cache_v1';
 var MAX_CALENDARS = 4;
 var MAX_EVENTS = 10;
 
@@ -28,6 +29,20 @@ var DEFAULT_SETTINGS = {
   icsUrls: [],         // Up to 4 .ics feed URLs (e.g. Personal + Work)
   demoEvents: false
 };
+
+// Serialized AppMessage queue so settings, weather, and calendar updates never collide
+var msgInFlight = false;
+var queuedPayload = null;
+var RETRY_DELAYS_MS = [800, 2000, 4500];
+
+// Sync generation counter & overlap guard so stale responses never overwrite newer saves
+var syncGen = 0;
+var calSyncInFlight = false;
+var lastPeriodicSyncAt = 0;
+
+function todayKey(d) {
+  return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+}
 
 function normalizeCalendarUrl(url) {
   if (!url) return '';
@@ -145,6 +160,59 @@ function saveCalStatuses(map) {
   }
 }
 
+function loadCalCache() {
+  try {
+    var raw = localStorage.getItem(CAL_CACHE_KEY);
+    if (raw) {
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return parsed;
+      }
+    }
+  } catch (e) {
+    // ignore
+  }
+  return {};
+}
+
+function saveCalCache(cache, activeUrls) {
+  try {
+    var pruned = {};
+    if (cache && activeUrls && activeUrls.length) {
+      for (var i = 0; i < activeUrls.length; i++) {
+        var u = activeUrls[i];
+        if (cache[u]) pruned[u] = cache[u];
+      }
+    }
+    localStorage.setItem(CAL_CACHE_KEY, JSON.stringify(pruned));
+  } catch (e) {
+    // ignore
+  }
+}
+
+function getCachedEventsForToday(cache, url, calIdx, now) {
+  if (!cache || !cache[url]) return null;
+  var entry = cache[url];
+  if (!entry || entry.dayKey !== todayKey(now) || !entry.events) return null;
+
+  var nowMin = now.getHours() * 60 + now.getMinutes();
+  var windowStart = Math.max(0, nowMin - 120);
+  var out = [];
+  for (var i = 0; i < entry.events.length; i++) {
+    var ev = entry.events[i];
+    if (ev.allDay || ev.endMin > windowStart) {
+      out.push({
+        startMin: ev.startMin,
+        endMin: ev.endMin,
+        title: ev.title,
+        calIdx: calIdx & 3,
+        allDay: !!ev.allDay
+      });
+    }
+  }
+  return out;
+}
+
 function formatShortTime(d) {
   var h = d.getHours();
   var m = d.getMinutes();
@@ -158,11 +226,18 @@ function httpGet(url, onOk, onErr, timeoutMs) {
   var xhr = new XMLHttpRequest();
   xhr.open('GET', url, true);
   xhr.timeout = timeoutMs || 15000;
+  try {
+    xhr.setRequestHeader('Cache-Control', 'no-cache');
+  } catch (e) {
+    // Some WebViews disallow setting Cache-Control; safe to ignore
+  }
   xhr.onload = function() {
     if (xhr.status >= 200 && xhr.status < 300) {
       onOk(xhr.responseText);
     } else {
-      onErr('HTTP ' + xhr.status, true);
+      // Treat 5xx / 429 as transient so retry & cache fallback can recover cleanly
+      var isPermanent = (xhr.status >= 400 && xhr.status < 500 && xhr.status !== 408 && xhr.status !== 429);
+      onErr('HTTP ' + xhr.status, isPermanent);
     }
   };
   xhr.onerror = function() { onErr('Network error', false); };
@@ -201,7 +276,7 @@ function packEventsPayload(payload, events) {
     var m = ((ev.calIdx | 0) & 3) | (ev.allDay ? 0x80 : 0);
     times.push(s & 0xff, (s >> 8) & 0xff, e & 0xff, (e >> 8) & 0xff);
     meta.push(m);
-    titles.push((ev.title || 'Event').replace(/\|/g, ' ').slice(0, 16));
+    titles.push(ics.cleanSummary(ev.title || 'Event'));
   }
 
   payload[keys.EventCount] = list.length;
@@ -212,22 +287,48 @@ function packEventsPayload(payload, events) {
   }
 }
 
-function sendPayloadToWatch(payload, attempt) {
-  var tries = attempt || 0;
-  Pebble.sendAppMessage(
-    payload,
-    function() {
-      console.log('Horizon: synced to watch');
-    },
-    function(e) {
-      console.log('Horizon: AppMessage failed (try ' + tries + '): ' + JSON.stringify(e));
-      if (tries < 1) {
-        setTimeout(function() {
-          sendPayloadToWatch(payload, tries + 1);
-        }, 1200);
+function flushAppMessageQueue() {
+  if (msgInFlight || !queuedPayload) return;
+  var payload = queuedPayload;
+  queuedPayload = null;
+  msgInFlight = true;
+
+  function attemptSend(tries) {
+    Pebble.sendAppMessage(
+      payload,
+      function() {
+        console.log('Horizon: synced to watch');
+        msgInFlight = false;
+        flushAppMessageQueue();
+      },
+      function(e) {
+        console.log('Horizon: AppMessage failed (try ' + tries + '): ' + JSON.stringify(e));
+        if (tries < RETRY_DELAYS_MS.length) {
+          setTimeout(function() {
+            attemptSend(tries + 1);
+          }, RETRY_DELAYS_MS[tries]);
+        } else {
+          msgInFlight = false;
+          flushAppMessageQueue();
+        }
       }
+    );
+  }
+
+  attemptSend(0);
+}
+
+function enqueueAppMessage(payload) {
+  if (!payload) return;
+  if (!queuedPayload) {
+    queuedPayload = {};
+  }
+  for (var k in payload) {
+    if (payload.hasOwnProperty(k)) {
+      queuedPayload[k] = payload[k];
     }
-  );
+  }
+  flushAppMessageQueue();
 }
 
 function fetchWeather(lat, lon, done) {
@@ -280,11 +381,12 @@ function fetchWeather(lat, lon, done) {
   });
 }
 
-function fetchSingleCalendar(url, calIdx, now, fromSave, done) {
+function fetchSingleCalendar(url, calIdx, now, fromSave, calCache, done) {
   if (url.indexOf('https://') !== 0 && url.indexOf('http://') !== 0) {
     done({
       events: [],
       error: true,
+      fresh: false,
       status: {
         ok: false,
         message: 'Invalid URL (must start with https:// or webcal://)',
@@ -301,6 +403,7 @@ function fetchSingleCalendar(url, calIdx, now, fromSave, done) {
         done({
           events: [],
           error: true,
+          fresh: false,
           status: {
             ok: false,
             message: 'URL did not return an .ics calendar (missing BEGIN:VCALENDAR)',
@@ -313,9 +416,15 @@ function fetchSingleCalendar(url, calIdx, now, fromSave, done) {
       try {
         var parsed = ics.parseIcsEvents(body, now, MAX_EVENTS, calIdx);
         console.log('Horizon: ICS[' + calIdx + '] ok (' + body.length + 'B, ' + parsed.length + ' upcoming)');
+        calCache[url] = {
+          dayKey: todayKey(now),
+          savedAt: now.getTime(),
+          events: parsed
+        };
         done({
           events: parsed,
           error: false,
+          fresh: true,
           status: {
             ok: true,
             count: parsed.length,
@@ -325,28 +434,37 @@ function fetchSingleCalendar(url, calIdx, now, fromSave, done) {
         });
       } catch (e) {
         console.log('Horizon: ICS parse error: ' + e);
+        var fallback = getCachedEventsForToday(calCache, url, calIdx, now);
         done({
-          events: [],
+          events: fallback !== null ? fallback : [],
           error: true,
+          fresh: false,
           status: {
             ok: false,
-            message: 'Could not parse .ics feed',
+            message: fallback !== null ? 'Parse error (showing cached events)' : 'Could not parse .ics feed',
             at: formatShortTime(now)
           }
         });
       }
-    }, function(err, isHttpError) {
+    }, function(err, isPermanent) {
       console.log('Horizon: ICS[' + calIdx + '] fetch error (try ' + attempt + '): ' + err);
-      if (!isHttpError && attempt < 1) {
-        setTimeout(function() { runFetch(attempt + 1); }, 1000);
+      if (!isPermanent && attempt < 1) {
+        setTimeout(function() { runFetch(attempt + 1); }, 1500);
         return;
       }
+      var cachedEvents = !isPermanent ? getCachedEventsForToday(calCache, url, calIdx, now) : null;
+      if (cachedEvents !== null) {
+        console.log('Horizon: ICS[' + calIdx + '] using ' + cachedEvents.length + ' cached events after transient error');
+      }
       done({
-        events: null,
-        error: fromSave || isHttpError,
+        events: cachedEvents,
+        error: isPermanent || (fromSave && cachedEvents === null),
+        fresh: false,
         status: {
           ok: false,
-          message: 'Fetch failed (' + err + ')',
+          message: cachedEvents !== null
+            ? ('Using cached events · ' + err)
+            : ('Fetch failed (' + err + ')'),
           at: formatShortTime(now)
         }
       });
@@ -391,6 +509,7 @@ function fetchCalendars(settings, fromSave, done) {
   var urls = sanitizeCalendarUrls(settings.icsUrls, settings.icsUrl);
   if (urls.length === 0) {
     saveCalStatuses({});
+    saveCalCache({}, []);
     if (settings.demoEvents) {
       done({ events: buildDemoEvents(now), error: false });
     } else {
@@ -399,25 +518,27 @@ function fetchCalendars(settings, fromSave, done) {
     return;
   }
 
+  var calCache = loadCalCache();
   var remaining = urls.length;
   var eventLists = [];
   var statuses = {};
   var anyError = false;
-  var anySuccess = false;
+  var anyEvents = false;
 
   for (var i = 0; i < urls.length; i++) {
     (function(calUrl, idx) {
-      fetchSingleCalendar(calUrl, idx, now, fromSave, function(res) {
+      fetchSingleCalendar(calUrl, idx, now, fromSave, calCache, function(res) {
         statuses[calUrl] = res.status;
         if (res.error) anyError = true;
         if (res.events !== null) {
-          anySuccess = true;
+          anyEvents = true;
           eventLists.push(res.events);
         }
         remaining -= 1;
         if (remaining <= 0) {
           saveCalStatuses(statuses);
-          var merged = anySuccess ? mergeEvents(eventLists, MAX_EVENTS) : (fromSave ? [] : null);
+          saveCalCache(calCache, urls);
+          var merged = anyEvents ? mergeEvents(eventLists, MAX_EVENTS) : (fromSave ? [] : null);
           done({ events: merged, error: anyError });
         }
       });
@@ -470,7 +591,7 @@ function resolveCoords(settings, cb) {
   }
 }
 
-function sendSettingsNow(settings) {
+function buildSettingsPayload(settings) {
   var payload = {};
   payload[keys.ConfigTheme] = settings.theme | 0;
   payload[keys.ConfigPalette] = settings.palette | 0;
@@ -484,68 +605,66 @@ function sendSettingsNow(settings) {
   payload[keys.ConfigFlickEnabled] = settings.flickEnabled ? 1 : 0;
   payload[keys.ConfigBtVibe] = settings.btVibe ? 1 : 0;
   payload[keys.ConfigDemoEvents] = settings.demoEvents ? 1 : 0;
-  payload[keys.CalendarError] = 0;
-  sendPayloadToWatch(payload, 0);
+  return payload;
 }
 
 function syncAll(includeSettings, fromSave) {
+  var nowMs = Date.now();
+  if (!fromSave && calSyncInFlight && (nowMs - lastPeriodicSyncAt) < 15000) {
+    console.log('Horizon: skipping overlapping refresh');
+    return;
+  }
+
+  var myGen = ++syncGen;
+  lastPeriodicSyncAt = nowMs;
   var settings = loadSettings();
-  var payload = {};
 
   if (includeSettings) {
+    var settingsPayload = buildSettingsPayload(settings);
     if (fromSave) {
-      sendSettingsNow(settings);
-    } else {
-      payload[keys.ConfigTheme] = settings.theme | 0;
-      payload[keys.ConfigPalette] = settings.palette | 0;
-      payload[keys.ConfigClockStyle] = settings.clockStyle | 0;
-      payload[keys.ConfigDefaultMode] = settings.defaultMode | 0;
-      payload[keys.ConfigAutoRevert] = settings.autoRevert !== false ? 1 : 0;
-      payload[keys.ConfigTouchEnabled] = settings.touchEnabled !== false ? 1 : 0;
-      payload[keys.ConfigShowSteps] = settings.showSteps !== false ? 1 : 0;
-      payload[keys.ConfigHourlyChime] = settings.hourlyChime ? 1 : 0;
-      payload[keys.ConfigUseCelsius] = settings.useCelsius ? 1 : 0;
-      payload[keys.ConfigFlickEnabled] = settings.flickEnabled ? 1 : 0;
-      payload[keys.ConfigBtVibe] = settings.btVibe ? 1 : 0;
-      payload[keys.ConfigDemoEvents] = settings.demoEvents ? 1 : 0;
+      settingsPayload[keys.CalendarError] = 0;
     }
+    enqueueAppMessage(settingsPayload);
   }
 
-  var pending = 2;
-  function maybeSend() {
-    pending -= 1;
-    if (pending <= 0) {
-      sendPayloadToWatch(payload, 0);
-    }
-  }
-
+  // Decoupled Weather Sync — delivers immediately without waiting on slow .ics feeds
   resolveCoords(settings, function(lat, lon) {
+    if (myGen !== syncGen) return;
     if (lat === null || lon === null) {
-      payload[keys.LocationMissing] = 1;
-      maybeSend();
+      var missPayload = {};
+      missPayload[keys.LocationMissing] = 1;
+      enqueueAppMessage(missPayload);
       return;
     }
-    payload[keys.LocationMissing] = 0;
     fetchWeather(lat, lon, function(w) {
+      if (myGen !== syncGen) return;
+      var wPayload = {};
+      wPayload[keys.LocationMissing] = 0;
       if (w) {
-        if (typeof w.tempC === 'number') payload[keys.WeatherTemp] = w.tempC;
-        if (typeof w.tempHighC === 'number') payload[keys.WeatherHigh] = w.tempHighC;
-        if (typeof w.tempLowC === 'number') payload[keys.WeatherLow] = w.tempLowC;
-        if (typeof w.weatherCode === 'number') payload[keys.WeatherCode] = w.weatherCode;
-        if (typeof w.sunriseMin === 'number') payload[keys.SunriseMin] = w.sunriseMin;
-        if (typeof w.sunsetMin === 'number') payload[keys.SunsetMin] = w.sunsetMin;
-        if (w.precip && w.precip.length) payload[keys.PrecipData] = w.precip;
+        if (typeof w.tempC === 'number') wPayload[keys.WeatherTemp] = w.tempC;
+        if (typeof w.tempHighC === 'number') wPayload[keys.WeatherHigh] = w.tempHighC;
+        if (typeof w.tempLowC === 'number') wPayload[keys.WeatherLow] = w.tempLowC;
+        if (typeof w.weatherCode === 'number') wPayload[keys.WeatherCode] = w.weatherCode;
+        if (typeof w.sunriseMin === 'number') wPayload[keys.SunriseMin] = w.sunriseMin;
+        if (typeof w.sunsetMin === 'number') wPayload[keys.SunsetMin] = w.sunsetMin;
+        if (w.precip && w.precip.length) wPayload[keys.PrecipData] = w.precip;
       }
-      maybeSend();
+      enqueueAppMessage(wPayload);
     });
   });
 
+  // Decoupled Calendar Sync — per-calendar cache fallback + generation guard
+  calSyncInFlight = true;
   fetchCalendars(settings, !!fromSave, function(res) {
-    payload[keys.CalendarError] = res.error ? 1 : 0;
-    if (res.events !== null) {
-      packEventsPayload(payload, res.events);
+    if (myGen === syncGen) {
+      calSyncInFlight = false;
+      var cPayload = {};
+      cPayload[keys.CalendarError] = res.error ? 1 : 0;
+      if (res.events !== null) {
+        packEventsPayload(cPayload, res.events);
+      }
+      enqueueAppMessage(cPayload);
     }
-    maybeSend();
   });
 }
 

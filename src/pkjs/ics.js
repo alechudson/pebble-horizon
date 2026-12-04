@@ -1,10 +1,80 @@
 // Lightweight RFC 5545 iCalendar (.ics) parser for PebbleKit JS
 // Extracts timed events (today / early tomorrow) and today's all-day events.
+// Supports VTIMEZONE/TZID, UID + RECURRENCE-ID overrides, RDATE, EXDATE,
+// DAILY/WEEKLY/MONTHLY(BYDAY & BYMONTHDAY)/YEARLY recurrences, streaming low-memory
+// parsing for large feeds, and UTF-8-safe title normalization for Pebble fonts.
 
 var DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-function unfoldLines(raw) {
-  return raw.replace(/\r\n[ \t]/g, '').replace(/\n[ \t]/g, '').split(/\r?\n/);
+// Fallback standard offsets (minutes from UTC) only used if a TZID is referenced
+// without a VTIMEZONE block in the feed.
+var FALLBACK_TZ_OFFSETS = {
+  'UTC': 0,
+  'ETC/UTC': 0,
+  'GMT': 0,
+  'ETC/GMT': 0,
+  'Z': 0,
+  'AMERICA/PHOENIX': -420,
+  'US/ARIZONA': -420,
+  'PACIFIC/HONOLULU': -600,
+  'ASIA/TOKYO': 540,
+  'ASIA/SINGAPORE': 480,
+  'ASIA/KOLKATA': 330,
+  'ASIA/DUBAI': 240
+};
+
+function forEachLogicalLine(raw, cb) {
+  if (!raw) return;
+  var len = raw.length;
+  var pos = 0;
+  var current = null;
+
+  while (pos < len) {
+    var nl = raw.indexOf('\n', pos);
+    var end = (nl === -1) ? len : nl;
+    var lineEnd = (end > pos && raw.charCodeAt(end - 1) === 13) ? (end - 1) : end;
+    var first = (lineEnd > pos) ? raw.charCodeAt(pos) : -1;
+
+    if ((first === 32 || first === 9) && current !== null) {
+      // RFC 5545 folded continuation line (starts with space or tab)
+      current += raw.slice(pos + 1, lineEnd);
+    } else {
+      if (current !== null) {
+        cb(current);
+      }
+      current = raw.slice(pos, lineEnd);
+    }
+
+    pos = (nl === -1) ? len : (nl + 1);
+  }
+  if (current !== null) {
+    cb(current);
+  }
+}
+
+function extractParam(keyPart, paramName) {
+  if (!keyPart || keyPart.indexOf(';') === -1) return '';
+  var parts = keyPart.split(';');
+  var target = paramName.toUpperCase() + '=';
+  for (var i = 1; i < parts.length; i++) {
+    var p = parts[i];
+    if (p.toUpperCase().indexOf(target) === 0) {
+      var v = p.slice(target.length).replace(/^\s+|\s+$/g, '');
+      if (v.length >= 2 && v.charAt(0) === '"' && v.charAt(v.length - 1) === '"') {
+        v = v.slice(1, -1);
+      }
+      return v;
+    }
+  }
+  return '';
+}
+
+function parseTzOffsetMin(str) {
+  if (!str) return null;
+  var m = str.replace(/^\s+|\s+$/g, '').match(/^([+-])(\d{2})(\d{2})(?:\d{2})?$/);
+  if (!m) return null;
+  var sign = (m[1] === '-') ? -1 : 1;
+  return sign * (parseInt(m[2], 10) * 60 + parseInt(m[3], 10));
 }
 
 function parseDateOnly(val) {
@@ -14,7 +84,121 @@ function parseDateOnly(val) {
   return new Date(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10), 0, 0, 0);
 }
 
-function parseIcsDate(val, allowDateOnly) {
+function parseWallClock(val) {
+  if (!val) return null;
+  var m = val.replace(/^\s+|\s+$/g, '').match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/);
+  if (!m) return null;
+  return {
+    y: parseInt(m[1], 10),
+    mo: parseInt(m[2], 10) - 1,
+    d: parseInt(m[3], 10),
+    hh: parseInt(m[4], 10),
+    mm: parseInt(m[5], 10),
+    ss: parseInt(m[6], 10),
+    isUtc: m[7] === 'Z'
+  };
+}
+
+function nthWeekdayOfMonth(year, month0, dayIdx, nth) {
+  var daysInMonth = new Date(year, month0 + 1, 0).getDate();
+  if (nth > 0) {
+    var firstDow = new Date(year, month0, 1).getDay();
+    var delta = (dayIdx - firstDow + 7) % 7;
+    var dom = 1 + delta + (nth - 1) * 7;
+    if (dom > daysInMonth) return null;
+    return dom;
+  }
+  if (nth < 0) {
+    var lastDow = new Date(year, month0, daysInMonth).getDay();
+    var back = (lastDow - dayIdx + 7) % 7;
+    var domNeg = daysInMonth - back + (nth + 1) * 7;
+    if (domNeg < 1) return null;
+    return domNeg;
+  }
+  return 1;
+}
+
+function latestRuleTransitionMs(comp, nowDate) {
+  if (!comp || !comp.dtstart) return null;
+  var wc = comp.dtstart;
+  var baseMs = Date.UTC(wc.y, wc.mo, wc.d, wc.hh, wc.mm, wc.ss);
+  var nowMs = nowDate.getTime();
+  if (baseMs > nowMs) return null;
+
+  if (!comp.rrule || comp.rrule.FREQ !== 'YEARLY') {
+    return baseMs;
+  }
+
+  var r = comp.rrule;
+  var mo = r.BYMONTH ? (parseInt(r.BYMONTH, 10) - 1) : wc.mo;
+  var best = baseMs;
+  var yr = nowDate.getUTCFullYear();
+
+  for (var y = yr - 1; y <= yr; y++) {
+    if (y < wc.y) continue;
+    var dom = wc.d;
+    if (r.BYDAY) {
+      var bm = r.BYDAY.match(/^([+-]?\d+)?([A-Z]{2})$/);
+      if (bm) {
+        var nth = bm[1] ? parseInt(bm[1], 10) : 1;
+        var dIdx = DAY_CODES.indexOf(bm[2]);
+        if (dIdx !== -1) {
+          var calc = nthWeekdayOfMonth(y, mo, dIdx, nth);
+          if (calc !== null) dom = calc;
+        }
+      }
+    } else if (r.BYMONTHDAY) {
+      dom = parseInt(r.BYMONTHDAY, 10) || wc.d;
+    }
+    var offFrom = (typeof comp.offsetFrom === 'number') ? comp.offsetFrom : 0;
+    var tMs = Date.UTC(y, mo, dom, wc.hh, wc.mm, wc.ss) - offFrom * 60000;
+    if (tMs <= nowMs && tMs > best) {
+      best = tMs;
+    }
+  }
+  return best;
+}
+
+function resolveTimezoneOffsets(vtzMap, nowDate) {
+  var resolved = {};
+  for (var tzid in vtzMap) {
+    if (!vtzMap.hasOwnProperty(tzid)) continue;
+    var comps = vtzMap[tzid];
+    var bestMs = -1e18;
+    var bestOff = null;
+    var fallbackOff = null;
+
+    for (var i = 0; i < comps.length; i++) {
+      var c = comps[i];
+      if (typeof c.offsetTo !== 'number') continue;
+      if (fallbackOff === null) fallbackOff = c.offsetTo;
+      var tMs = latestRuleTransitionMs(c, nowDate);
+      if (tMs !== null && tMs >= bestMs) {
+        bestMs = tMs;
+        bestOff = c.offsetTo;
+      }
+    }
+    if (bestOff !== null) {
+      resolved[tzid] = bestOff;
+      resolved[tzid.toUpperCase()] = bestOff;
+    } else if (fallbackOff !== null) {
+      resolved[tzid] = fallbackOff;
+      resolved[tzid.toUpperCase()] = fallbackOff;
+    }
+  }
+  return resolved;
+}
+
+function lookupTzOffsetMin(tzid, tzOffsets) {
+  if (!tzid) return null;
+  if (tzOffsets && typeof tzOffsets[tzid] === 'number') return tzOffsets[tzid];
+  var upper = tzid.toUpperCase();
+  if (tzOffsets && typeof tzOffsets[upper] === 'number') return tzOffsets[upper];
+  if (typeof FALLBACK_TZ_OFFSETS[upper] === 'number') return FALLBACK_TZ_OFFSETS[upper];
+  return null;
+}
+
+function parseIcsDate(val, allowDateOnly, tzid, tzOffsets) {
   if (!val) return null;
   val = val.replace(/^\s+|\s+$/g, '');
 
@@ -29,25 +213,24 @@ function parseIcsDate(val, allowDateOnly) {
     );
   }
 
-  var m = val.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/);
-  if (!m) return null;
+  var wc = parseWallClock(val);
+  if (!wc) return null;
 
-  var y = parseInt(m[1], 10);
-  var mo = parseInt(m[2], 10) - 1;
-  var d = parseInt(m[3], 10);
-  var hh = parseInt(m[4], 10);
-  var mm = parseInt(m[5], 10);
-  var ss = parseInt(m[6], 10);
-
-  if (m[7] === 'Z') {
-    return new Date(Date.UTC(y, mo, d, hh, mm, ss));
+  if (wc.isUtc) {
+    return new Date(Date.UTC(wc.y, wc.mo, wc.d, wc.hh, wc.mm, wc.ss));
   }
-  return new Date(y, mo, d, hh, mm, ss);
+  if (tzid) {
+    var offMin = lookupTzOffsetMin(tzid, tzOffsets);
+    if (offMin !== null) {
+      return new Date(Date.UTC(wc.y, wc.mo, wc.d, wc.hh, wc.mm, wc.ss) - offMin * 60000);
+    }
+  }
+  return new Date(wc.y, wc.mo, wc.d, wc.hh, wc.mm, wc.ss);
 }
 
 function parseIcsDurationMs(val) {
   if (!val) return 0;
-  var m = val.match(/^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i);
+  var m = val.match(/^[+-]?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i);
   if (!m) return 0;
   var weeks = parseInt(m[1] || '0', 10);
   var days = parseInt(m[2] || '0', 10);
@@ -67,6 +250,30 @@ function daysBetweenLocal(a, b) {
   return Math.round((utcB - utcA) / 86400000);
 }
 
+function utf8ByteLen(str) {
+  var bytes = 0;
+  for (var i = 0; i < str.length; i++) {
+    var c = str.charCodeAt(i);
+    if (c < 0x80) bytes += 1;
+    else if (c < 0x800) bytes += 2;
+    else bytes += 3;
+  }
+  return bytes;
+}
+
+function sliceUtf8Bytes(str, maxBytes) {
+  var bytes = 0;
+  var end = 0;
+  for (var i = 0; i < str.length; i++) {
+    var c = str.charCodeAt(i);
+    var add = (c < 0x80) ? 1 : (c < 0x800 ? 2 : 3);
+    if (bytes + add > maxBytes) break;
+    bytes += add;
+    end = i + 1;
+  }
+  return str.slice(0, end);
+}
+
 function cleanSummary(str) {
   if (!str) return 'Event';
   var s = str
@@ -75,16 +282,25 @@ function cleanSummary(str) {
     .replace(/\\n/gi, ' ')
     .replace(/\\\\/g, '\\')
     .replace(/\|/g, ' ')
+    // Normalize typographic punctuation to ASCII so Pebble bitmap fonts render cleanly
+    .replace(/[\u2018\u2019\u02BC]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2013\u2014\u2212]/g, '-')
+    .replace(/\u2026/g, '...')
+    .replace(/\u00A0/g, ' ')
+    // Strip emojis (UTF-16 surrogates), dingbats, variation selectors, and ZWJ
+    .replace(/[\uD800-\uDFFF]/g, '')
+    .replace(/[\u2600-\u27BF\uFE0E\uFE0F\u200D]/g, '')
     .replace(/\s+/g, ' ')
     .replace(/^\s+|\s+$/g, '');
 
   // Strip noisy RSVP/email prefixes so watch pill shows the actual event name
-  s = s.replace(/^(maybe|tentative|accepted|declined|updated invitation|invitation|reminder|fwd?|re)\s*:\s*/i, '');
+  s = s.replace(/^(maybe|tentative|accepted|declined|updated invitation|invitation|reminder|canceled|cancelled|fwd?|re)\s*:\s*/i, '');
   s = s.replace(/^\s+|\s+$/g, '');
 
-  // Trim cleanly at a word boundary when longer than 16 chars to avoid orphan trailing letters
-  if (s.length > 16) {
-    var cut = s.slice(0, 16);
+  // Trim cleanly at a word boundary while guaranteeing <= 16 UTF-8 bytes
+  if (utf8ByteLen(s) > 16) {
+    var cut = sliceUtf8Bytes(s, 16);
     var lastSpace = cut.lastIndexOf(' ');
     if (lastSpace >= 7) {
       s = cut.slice(0, lastSpace);
@@ -109,10 +325,29 @@ function parseRRule(rruleStr) {
   return out;
 }
 
-function matchesRecurrenceOnDay(ev, occDay) {
+function matchesByDayMonthly(byDayStr, occDay) {
+  var dowCode = DAY_CODES[occDay.getDay()];
+  var dom = occDay.getDate();
+  var daysInMonth = new Date(occDay.getFullYear(), occDay.getMonth() + 1, 0).getDate();
+  var nthPos = Math.floor((dom - 1) / 7) + 1;
+  var nthNeg = -Math.floor((daysInMonth - dom) / 7) - 1;
+
+  var tokens = byDayStr.split(',');
+  for (var i = 0; i < tokens.length; i++) {
+    var m = tokens[i].match(/^([+-]?\d+)?([A-Z]{2})$/);
+    if (!m || m[2] !== dowCode) continue;
+    if (!m[1]) return true;
+    var pos = parseInt(m[1], 10);
+    if (pos > 0 && nthPos === pos) return true;
+    if (pos < 0 && nthNeg === pos) return true;
+  }
+  return false;
+}
+
+function matchesRecurrenceOnDay(ev, occDay, tzOffsets) {
   var rrule = ev.rrule;
   var startDate = ev.allDay ? ev.allDayStart : ev.dtstart;
-  var untilDate = rrule.UNTIL ? parseIcsDate(rrule.UNTIL, true) : null;
+  var untilDate = rrule.UNTIL ? parseIcsDate(rrule.UNTIL, true, '', tzOffsets) : null;
   if (untilDate && occDay.getTime() > untilDate.getTime()) return false;
   if (ev.exdates && ev.exdates[dayKey(occDay)]) return false;
 
@@ -129,13 +364,24 @@ function matchesRecurrenceOnDay(ev, occDay) {
     return true;
   }
   if (freq === 'WEEKLY') {
-    var startWeekSun = diffDays + startDate.getDay();
-    var diffWeeks = Math.floor(startWeekSun / 7);
+    var wkstIdx = rrule.WKST ? DAY_CODES.indexOf(rrule.WKST) : 1; // RFC default MO
+    if (wkstIdx < 0) wkstIdx = 1;
+    var startOffsetInWeek = (startDate.getDay() - wkstIdx + 7) % 7;
+    var diffWeeks = Math.floor((diffDays + startOffsetInWeek) / 7);
     if ((diffWeeks % interval) !== 0) return false;
     var dayCode = DAY_CODES[occDay.getDay()];
-    var matchesDay = rrule.BYDAY
-      ? (rrule.BYDAY.indexOf(dayCode) !== -1)
-      : (occDay.getDay() === startDate.getDay());
+    var matchesDay = false;
+    if (rrule.BYDAY) {
+      var list = rrule.BYDAY.split(',');
+      for (var w = 0; w < list.length; w++) {
+        if (list[w].slice(-2) === dayCode) {
+          matchesDay = true;
+          break;
+        }
+      }
+    } else {
+      matchesDay = (occDay.getDay() === startDate.getDay());
+    }
     if (!matchesDay) return false;
     if (count > 0) {
       var perWeek = rrule.BYDAY ? rrule.BYDAY.split(',').length : 1;
@@ -148,22 +394,37 @@ function matchesRecurrenceOnDay(ev, occDay) {
       (occDay.getMonth() - startDate.getMonth());
     if (diffMonths < 0 || (diffMonths % interval) !== 0) return false;
     if (count > 0 && Math.floor(diffMonths / interval) >= count) return false;
-    var targetDom = rrule.BYMONTHDAY ? parseInt(rrule.BYMONTHDAY, 10) : startDate.getDate();
-    return occDay.getDate() === targetDom;
+    if (rrule.BYDAY) {
+      return matchesByDayMonthly(rrule.BYDAY, occDay);
+    }
+    if (rrule.BYMONTHDAY) {
+      var daysInMo = new Date(occDay.getFullYear(), occDay.getMonth() + 1, 0).getDate();
+      var domList = rrule.BYMONTHDAY.split(',');
+      for (var d = 0; d < domList.length; d++) {
+        var target = parseInt(domList[d], 10);
+        if (target < 0) target = daysInMo + target + 1;
+        if (occDay.getDate() === target) return true;
+      }
+      return false;
+    }
+    return occDay.getDate() === startDate.getDate();
   }
   if (freq === 'YEARLY') {
     var diffYears = occDay.getFullYear() - startDate.getFullYear();
     if (diffYears < 0 || (diffYears % interval) !== 0) return false;
     if (count > 0 && Math.floor(diffYears / interval) >= count) return false;
     var targetMo = rrule.BYMONTH ? (parseInt(rrule.BYMONTH, 10) - 1) : startDate.getMonth();
+    if (occDay.getMonth() !== targetMo) return false;
+    if (rrule.BYDAY) {
+      return matchesByDayMonthly(rrule.BYDAY, occDay);
+    }
     var targetDay = rrule.BYMONTHDAY ? parseInt(rrule.BYMONTHDAY, 10) : startDate.getDate();
-    return occDay.getMonth() === targetMo && occDay.getDate() === targetDay;
+    return occDay.getDate() === targetDay;
   }
   return false;
 }
 
 function parseIcsEvents(icsText, nowDate, maxEvents, calIdx) {
-  var lines = unfoldLines(icsText);
   var startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), 0, 0, 0);
   var todayMs = startOfToday.getTime();
   var nowMin = nowDate.getHours() * 60 + nowDate.getMinutes();
@@ -171,44 +432,156 @@ function parseIcsEvents(icsText, nowDate, maxEvents, calIdx) {
   var windowMinEnd = 36 * 60;
   var cal = (typeof calIdx === 'number') ? (calIdx & 3) : 0;
 
-  var rawEvents = [];
-  var cur = null;
+  // Coarse keep bounds for non-recurring single events (reduces memory on multi-year feeds)
+  var coarseMinMs = todayMs - 2 * 86400000;
+  var coarseMaxMs = todayMs + 3 * 86400000;
 
-  for (var i = 0; i < lines.length; i++) {
-    var line = lines[i];
-    if (line === 'BEGIN:VEVENT') {
-      cur = { exdates: {} };
-      continue;
+  // Pass 1: extract VTIMEZONE blocks so TZID offsets are ready for VEVENT parsing
+  var vtzMap = {};
+  var inVtz = false;
+  var curTzid = '';
+  var curTzComps = null;
+  var curTzSub = null;
+
+  forEachLogicalLine(icsText, function(line) {
+    if (line === 'BEGIN:VTIMEZONE') {
+      inVtz = true;
+      curTzid = '';
+      curTzComps = [];
+      curTzSub = null;
+      return;
     }
-    if (line === 'END:VEVENT') {
-      if (cur && (cur.dtstart || cur.allDayStart)) {
-        rawEvents.push(cur);
+    if (line === 'END:VTIMEZONE') {
+      if (inVtz && curTzid && curTzComps && curTzComps.length > 0) {
+        vtzMap[curTzid] = curTzComps;
       }
-      cur = null;
-      continue;
+      inVtz = false;
+      curTzid = '';
+      curTzComps = null;
+      curTzSub = null;
+      return;
     }
-    if (!cur) continue;
+    if (!inVtz) return;
+
+    if (line === 'BEGIN:STANDARD' || line === 'BEGIN:DAYLIGHT') {
+      curTzSub = {};
+      return;
+    }
+    if (line === 'END:STANDARD' || line === 'END:DAYLIGHT') {
+      if (curTzSub && curTzComps) curTzComps.push(curTzSub);
+      curTzSub = null;
+      return;
+    }
 
     var colon = line.indexOf(':');
-    if (colon === -1) continue;
+    if (colon === -1) return;
+    var key = line.slice(0, colon).split(';')[0].toUpperCase();
+    var val = line.slice(colon + 1);
+
+    if (!curTzSub && key === 'TZID') {
+      curTzid = val.replace(/^\s+|\s+$/g, '');
+    } else if (curTzSub) {
+      if (key === 'TZOFFSETTO') {
+        curTzSub.offsetTo = parseTzOffsetMin(val);
+      } else if (key === 'TZOFFSETFROM') {
+        curTzSub.offsetFrom = parseTzOffsetMin(val);
+      } else if (key === 'DTSTART') {
+        curTzSub.dtstart = parseWallClock(val);
+      } else if (key === 'RRULE') {
+        curTzSub.rrule = parseRRule(val);
+      }
+    }
+  });
+
+  var tzOffsets = resolveTimezoneOffsets(vtzMap, nowDate);
+
+  // Pass 2: stream VEVENT blocks, discarding ancient/far-future non-recurring events immediately
+  var rawEvents = [];
+  var overridesByUid = {};
+  var cur = null;
+  var inValarm = false;
+
+  forEachLogicalLine(icsText, function(line) {
+    if (line === 'BEGIN:VALARM') {
+      inValarm = true;
+      return;
+    }
+    if (line === 'END:VALARM') {
+      inValarm = false;
+      return;
+    }
+    if (inValarm) return;
+
+    if (line === 'BEGIN:VEVENT') {
+      cur = { exdates: {}, rdates: [] };
+      return;
+    }
+    if (line === 'END:VEVENT') {
+      if (cur) {
+        // Always register RECURRENCE-ID overrides (even CANCELLED ones!) so the master RRULE
+        // suppresses the moved or cancelled occurrence on that day.
+        if (cur.uid && cur.recurrenceIdDate) {
+          if (!overridesByUid[cur.uid]) overridesByUid[cur.uid] = {};
+          overridesByUid[cur.uid][dayKey(cur.recurrenceIdDate)] = true;
+        }
+
+        if ((cur.dtstart || cur.allDayStart) && cur.status !== 'CANCELLED') {
+          var keep = false;
+          if ((cur.rrule && cur.rrule.FREQ) || (cur.rdates && cur.rdates.length > 0)) {
+            keep = true;
+          } else if (cur.allDay && cur.allDayStart) {
+            var adStart = cur.allDayStart.getTime();
+            var adEnd = cur.allDayEnd ? cur.allDayEnd.getTime() : (adStart + Math.max(86400000, cur.durationMs || 86400000));
+            if (adEnd >= coarseMinMs && adStart <= coarseMaxMs) keep = true;
+          } else if (cur.dtstart) {
+            var evStart = cur.dtstart.getTime();
+            var evEnd = cur.dtend ? cur.dtend.getTime() : (evStart + Math.max(1800000, cur.durationMs || 1800000));
+            if (evEnd >= coarseMinMs && evStart <= coarseMaxMs) keep = true;
+          }
+          if (keep) {
+            rawEvents.push(cur);
+          }
+        }
+      }
+      cur = null;
+      return;
+    }
+    if (!cur) return;
+
+    var colon = line.indexOf(':');
+    if (colon === -1) return;
     var keyPart = line.slice(0, colon);
     var val = line.slice(colon + 1);
     var key = keyPart.split(';')[0].toUpperCase();
 
-    if (key === 'DTSTART') {
+    if (key === 'UID') {
+      cur.uid = val.replace(/^\s+|\s+$/g, '');
+    } else if (key === 'DTSTART') {
       var dateOnly = parseDateOnly(val);
       if (dateOnly) {
         cur.allDay = true;
         cur.allDayStart = dateOnly;
       } else {
-        cur.dtstart = parseIcsDate(val, false);
+        var tzid = extractParam(keyPart, 'TZID');
+        cur.dtstartTzid = tzid;
+        cur.dtstartWall = parseWallClock(val);
+        cur.dtstart = parseIcsDate(val, false, tzid, tzOffsets);
       }
     } else if (key === 'DTEND') {
       var endDateOnly = parseDateOnly(val);
       if (endDateOnly) {
         cur.allDayEnd = endDateOnly;
       } else {
-        cur.dtend = parseIcsDate(val, false);
+        var endTzid = extractParam(keyPart, 'TZID') || cur.dtstartTzid || '';
+        cur.dtend = parseIcsDate(val, false, endTzid, tzOffsets);
+      }
+    } else if (key === 'RECURRENCE-ID') {
+      var recDateOnly = parseDateOnly(val);
+      if (recDateOnly) {
+        cur.recurrenceIdDate = recDateOnly;
+      } else {
+        var recTzid = extractParam(keyPart, 'TZID');
+        cur.recurrenceIdDate = parseIcsDate(val, true, recTzid, tzOffsets);
       }
     } else if (key === 'DURATION') {
       cur.durationMs = parseIcsDurationMs(val);
@@ -217,24 +590,34 @@ function parseIcsEvents(icsText, nowDate, maxEvents, calIdx) {
     } else if (key === 'RRULE') {
       cur.rrule = parseRRule(val);
     } else if (key === 'STATUS') {
-      cur.status = val.toUpperCase();
+      cur.status = val.replace(/^\s+|\s+$/g, '').toUpperCase();
     } else if (key === 'EXDATE') {
+      var exTzid = extractParam(keyPart, 'TZID');
       var exList = val.split(',');
       for (var ex = 0; ex < exList.length; ex++) {
-        var exd = parseIcsDate(exList[ex], true);
+        var exd = parseDateOnly(exList[ex]) || parseIcsDate(exList[ex], true, exTzid, tzOffsets);
         if (exd) {
           cur.exdates[dayKey(exd)] = true;
         }
       }
+    } else if (key === 'RDATE') {
+      var rTzid = extractParam(keyPart, 'TZID');
+      var rList = val.split(',');
+      for (var rd = 0; rd < rList.length; rd++) {
+        var rdd = parseDateOnly(rList[rd]) || parseIcsDate(rList[rd], true, rTzid, tzOffsets);
+        if (rdd) {
+          cur.rdates.push(rdd);
+        }
+      }
     }
-  }
+  });
 
   var timedResults = [];
   var allDayResults = [];
 
   for (var j = 0; j < rawEvents.length; j++) {
     var ev = rawEvents[j];
-    if (ev.status === 'CANCELLED') continue;
+    var uidOverrides = (ev.uid && !ev.recurrenceIdDate) ? overridesByUid[ev.uid] : null;
 
     if (ev.allDay && ev.allDayStart) {
       var spanDays = 1;
@@ -245,13 +628,27 @@ function parseIcsEvents(icsText, nowDate, maxEvents, calIdx) {
       }
 
       var happensToday = false;
-      if (!ev.rrule || !ev.rrule.FREQ) {
-        var dFromStart = daysBetweenLocal(ev.allDayStart, startOfToday);
-        if (dFromStart >= 0 && dFromStart < spanDays && !(ev.exdates && ev.exdates[dayKey(startOfToday)])) {
-          happensToday = true;
+      var todayKeyVal = dayKey(startOfToday);
+      var suppressed = (ev.exdates && ev.exdates[todayKeyVal]) ||
+        (uidOverrides && uidOverrides[todayKeyVal]);
+
+      if (!suppressed) {
+        if (!ev.rrule || !ev.rrule.FREQ) {
+          var dFromStart = daysBetweenLocal(ev.allDayStart, startOfToday);
+          if (dFromStart >= 0 && dFromStart < spanDays) {
+            happensToday = true;
+          }
+        } else {
+          happensToday = matchesRecurrenceOnDay(ev, startOfToday, tzOffsets);
         }
-      } else {
-        happensToday = matchesRecurrenceOnDay(ev, startOfToday);
+        if (!happensToday && ev.rdates && ev.rdates.length > 0) {
+          for (var ra = 0; ra < ev.rdates.length; ra++) {
+            if (dayKey(ev.rdates[ra]) === todayKeyVal) {
+              happensToday = true;
+              break;
+            }
+          }
+        }
       }
 
       if (happensToday && allDayResults.length < 2) {
@@ -281,20 +678,47 @@ function parseIcsEvents(icsText, nowDate, maxEvents, calIdx) {
     if (!ev.rrule || !ev.rrule.FREQ) {
       candidates.push(ev.dtstart);
     } else {
-      for (var dOff = 0; dOff <= 1; dOff++) {
+      var activeTzOff = ev.dtstartTzid ? lookupTzOffsetMin(ev.dtstartTzid, tzOffsets) : null;
+      // Include yesterday (-1) in case an overnight meeting spans past midnight into today
+      for (var dOff = -1; dOff <= 1; dOff++) {
         var targetDay = new Date(todayMs + dOff * 86400000);
-        var occ = new Date(
-          targetDay.getFullYear(),
-          targetDay.getMonth(),
-          targetDay.getDate(),
-          ev.dtstart.getHours(),
-          ev.dtstart.getMinutes(),
-          0
-        );
+        var occ;
+        if (activeTzOff !== null && ev.dtstartWall && !ev.dtstartWall.isUtc) {
+          // DST-accurate wall-clock conversion in the event's own timezone
+          occ = new Date(
+            Date.UTC(
+              targetDay.getFullYear(),
+              targetDay.getMonth(),
+              targetDay.getDate(),
+              ev.dtstartWall.hh,
+              ev.dtstartWall.mm,
+              0
+            ) - activeTzOff * 60000
+          );
+        } else {
+          occ = new Date(
+            targetDay.getFullYear(),
+            targetDay.getMonth(),
+            targetDay.getDate(),
+            ev.dtstart.getHours(),
+            ev.dtstart.getMinutes(),
+            0
+          );
+        }
         if (occ.getTime() < ev.dtstart.getTime()) continue;
-        if (matchesRecurrenceOnDay(ev, occ)) {
+        if (uidOverrides && uidOverrides[dayKey(occ)]) continue;
+        if (matchesRecurrenceOnDay(ev, occ, tzOffsets)) {
           candidates.push(occ);
         }
+      }
+    }
+
+    if (ev.rdates && ev.rdates.length > 0) {
+      for (var rt = 0; rt < ev.rdates.length; rt++) {
+        var rdDate = ev.rdates[rt];
+        var rdKey = dayKey(rdDate);
+        if ((ev.exdates && ev.exdates[rdKey]) || (uidOverrides && uidOverrides[rdKey])) continue;
+        candidates.push(rdDate);
       }
     }
 
@@ -323,5 +747,6 @@ function parseIcsEvents(icsText, nowDate, maxEvents, calIdx) {
 }
 
 module.exports = {
-  parseIcsEvents: parseIcsEvents
+  parseIcsEvents: parseIcsEvents,
+  cleanSummary: cleanSummary
 };

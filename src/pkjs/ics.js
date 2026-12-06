@@ -23,7 +23,7 @@ var FALLBACK_TZ_OFFSETS = {
   'ASIA/DUBAI': 240
 };
 
-function forEachLogicalLine(raw, cb) {
+function forEachLogicalLine(raw, cb, shouldKeepLine) {
   if (!raw) return;
   var len = raw.length;
   var pos = 0;
@@ -35,14 +35,20 @@ function forEachLogicalLine(raw, cb) {
     var lineEnd = (end > pos && raw.charCodeAt(end - 1) === 13) ? (end - 1) : end;
     var first = (lineEnd > pos) ? raw.charCodeAt(pos) : -1;
 
-    if ((first === 32 || first === 9) && current !== null) {
+    if (first === 32 || first === 9) {
       // RFC 5545 folded continuation line (starts with space or tab)
-      current += raw.slice(pos + 1, lineEnd);
+      if (current !== null) {
+        current += raw.slice(pos + 1, lineEnd);
+      }
     } else {
       if (current !== null) {
         cb(current);
       }
-      current = raw.slice(pos, lineEnd);
+      if (!shouldKeepLine || shouldKeepLine(raw, pos, lineEnd)) {
+        current = raw.slice(pos, lineEnd);
+      } else {
+        current = null;
+      }
     }
 
     pos = (nl === -1) ? len : (nl + 1);
@@ -50,6 +56,33 @@ function forEachLogicalLine(raw, cb) {
   if (current !== null) {
     cb(current);
   }
+}
+
+var VEVENT_PROP_PREFIXES = [
+  'BEGIN:', 'END:',
+  'UID:', 'UID;',
+  'DTSTART:', 'DTSTART;',
+  'DTEND:', 'DTEND;',
+  'RECURRENCE-ID:', 'RECURRENCE-ID;',
+  'DURATION:', 'DURATION;',
+  'SUMMARY:', 'SUMMARY;',
+  'RRULE:', 'RRULE;',
+  'STATUS:', 'STATUS;',
+  'EXDATE:', 'EXDATE;',
+  'RDATE:', 'RDATE;'
+];
+
+function isRelevantVeventLine(raw, pos, lineEnd) {
+  var lineLen = lineEnd - pos;
+  if (lineLen < 4) return false;
+  var headLen = lineLen < 15 ? lineLen : 15;
+  var head = raw.slice(pos, pos + headLen).toUpperCase();
+  for (var i = 0; i < VEVENT_PROP_PREFIXES.length; i++) {
+    if (head.indexOf(VEVENT_PROP_PREFIXES[i]) === 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function extractParam(keyPart, paramName) {
@@ -436,87 +469,79 @@ function parseIcsEvents(icsText, nowDate, maxEvents, calIdx) {
   var coarseMinMs = todayMs - 2 * 86400000;
   var coarseMaxMs = todayMs + 3 * 86400000;
 
-  // Pass 1: extract VTIMEZONE blocks so TZID offsets are ready for VEVENT parsing
+  // Pass 1: jump directly to VTIMEZONE blocks (avoids scanning/allocating VEVENT lines twice)
   var vtzMap = {};
-  var inVtz = false;
-  var curTzid = '';
-  var curTzComps = null;
-  var curTzSub = null;
-
-  forEachLogicalLine(icsText, function(line) {
-    if (line === 'BEGIN:VTIMEZONE') {
-      inVtz = true;
-      curTzid = '';
-      curTzComps = [];
-      curTzSub = null;
-      return;
-    }
-    if (line === 'END:VTIMEZONE') {
-      if (inVtz && curTzid && curTzComps && curTzComps.length > 0) {
-        vtzMap[curTzid] = curTzComps;
-      }
-      inVtz = false;
-      curTzid = '';
-      curTzComps = null;
-      curTzSub = null;
-      return;
-    }
-    if (!inVtz) return;
-
-    if (line === 'BEGIN:STANDARD' || line === 'BEGIN:DAYLIGHT') {
-      curTzSub = {};
-      return;
-    }
-    if (line === 'END:STANDARD' || line === 'END:DAYLIGHT') {
-      if (curTzSub && curTzComps) curTzComps.push(curTzSub);
-      curTzSub = null;
-      return;
-    }
-
-    var colon = line.indexOf(':');
-    if (colon === -1) return;
-    var key = line.slice(0, colon).split(';')[0].toUpperCase();
-    var val = line.slice(colon + 1);
-
-    if (!curTzSub && key === 'TZID') {
-      curTzid = val.replace(/^\s+|\s+$/g, '');
-    } else if (curTzSub) {
-      if (key === 'TZOFFSETTO') {
-        curTzSub.offsetTo = parseTzOffsetMin(val);
-      } else if (key === 'TZOFFSETFROM') {
-        curTzSub.offsetFrom = parseTzOffsetMin(val);
-      } else if (key === 'DTSTART') {
-        curTzSub.dtstart = parseWallClock(val);
-      } else if (key === 'RRULE') {
-        curTzSub.rrule = parseRRule(val);
+  var scanPos = 0;
+  while (scanPos < icsText.length) {
+    var tzStart = icsText.indexOf('BEGIN:VTIMEZONE', scanPos);
+    if (tzStart === -1) break;
+    if (tzStart > 0) {
+      var prevCh = icsText.charCodeAt(tzStart - 1);
+      if (prevCh !== 10 && prevCh !== 13) {
+        scanPos = tzStart + 15;
+        continue;
       }
     }
-  });
+    var tzEnd = icsText.indexOf('END:VTIMEZONE', tzStart + 15);
+    if (tzEnd === -1) break;
+    var tzBlock = icsText.slice(tzStart, tzEnd + 13);
+    scanPos = tzEnd + 13;
+
+    var curTzid = '';
+    var curTzComps = [];
+    var curTzSub = null;
+    forEachLogicalLine(tzBlock, function(line) {
+      var trimmed = line.replace(/^\s+|\s+$/g, '');
+      if (trimmed === 'BEGIN:STANDARD' || trimmed === 'BEGIN:DAYLIGHT') {
+        curTzSub = {};
+        return;
+      }
+      if (trimmed === 'END:STANDARD' || trimmed === 'END:DAYLIGHT') {
+        if (curTzSub) curTzComps.push(curTzSub);
+        curTzSub = null;
+        return;
+      }
+      var colon = line.indexOf(':');
+      if (colon === -1) return;
+      var key = line.slice(0, colon).split(';')[0].toUpperCase();
+      var val = line.slice(colon + 1);
+
+      if (!curTzSub && key === 'TZID') {
+        curTzid = val.replace(/^\s+|\s+$/g, '');
+      } else if (curTzSub) {
+        if (key === 'TZOFFSETTO') {
+          curTzSub.offsetTo = parseTzOffsetMin(val);
+        } else if (key === 'TZOFFSETFROM') {
+          curTzSub.offsetFrom = parseTzOffsetMin(val);
+        } else if (key === 'DTSTART') {
+          curTzSub.dtstart = parseWallClock(val);
+        } else if (key === 'RRULE') {
+          curTzSub.rrule = parseRRule(val);
+        }
+      }
+    });
+    if (curTzid && curTzComps.length > 0) {
+      vtzMap[curTzid] = curTzComps;
+    }
+  }
 
   var tzOffsets = resolveTimezoneOffsets(vtzMap, nowDate);
 
-  // Pass 2: stream VEVENT blocks, discarding ancient/far-future non-recurring events immediately
+  // Pass 2: stream relevant VEVENT lines only (skips unfolding DESCRIPTION/ATTENDEE blobs)
   var rawEvents = [];
   var overridesByUid = {};
   var cur = null;
   var inValarm = false;
 
   forEachLogicalLine(icsText, function(line) {
-    if (line === 'BEGIN:VALARM') {
-      inValarm = true;
-      return;
-    }
-    if (line === 'END:VALARM') {
+    var trimmed = line.replace(/^\s+|\s+$/g, '');
+    if (trimmed === 'BEGIN:VEVENT') {
       inValarm = false;
-      return;
-    }
-    if (inValarm) return;
-
-    if (line === 'BEGIN:VEVENT') {
       cur = { exdates: {}, rdates: [] };
       return;
     }
-    if (line === 'END:VEVENT') {
+    if (trimmed === 'END:VEVENT') {
+      inValarm = false;
       if (cur) {
         // Always register RECURRENCE-ID overrides (even CANCELLED ones!) so the master RRULE
         // suppresses the moved or cancelled occurrence on that day.
@@ -527,8 +552,14 @@ function parseIcsEvents(icsText, nowDate, maxEvents, calIdx) {
 
         if ((cur.dtstart || cur.allDayStart) && cur.status !== 'CANCELLED') {
           var keep = false;
-          if ((cur.rrule && cur.rrule.FREQ) || (cur.rdates && cur.rdates.length > 0)) {
+          if (cur.rdates && cur.rdates.length > 0) {
             keep = true;
+          } else if (cur.rrule && cur.rrule.FREQ) {
+            // Drop long-expired recurring series early to save memory on multi-year feeds
+            var untilD = cur.rrule.UNTIL ? parseIcsDate(cur.rrule.UNTIL, true, '', tzOffsets) : null;
+            if (!untilD || untilD.getTime() >= coarseMinMs) {
+              keep = true;
+            }
           } else if (cur.allDay && cur.allDayStart) {
             var adStart = cur.allDayStart.getTime();
             var adEnd = cur.allDayEnd ? cur.allDayEnd.getTime() : (adStart + Math.max(86400000, cur.durationMs || 86400000));
@@ -546,7 +577,15 @@ function parseIcsEvents(icsText, nowDate, maxEvents, calIdx) {
       cur = null;
       return;
     }
-    if (!cur) return;
+    if (trimmed === 'BEGIN:VALARM') {
+      inValarm = true;
+      return;
+    }
+    if (trimmed === 'END:VALARM') {
+      inValarm = false;
+      return;
+    }
+    if (inValarm || !cur) return;
 
     var colon = line.indexOf(':');
     if (colon === -1) return;
@@ -610,7 +649,7 @@ function parseIcsEvents(icsText, nowDate, maxEvents, calIdx) {
         }
       }
     }
-  });
+  }, isRelevantVeventLine);
 
   var timedResults = [];
   var allDayResults = [];
@@ -679,9 +718,15 @@ function parseIcsEvents(icsText, nowDate, maxEvents, calIdx) {
       candidates.push(ev.dtstart);
     } else {
       var activeTzOff = ev.dtstartTzid ? lookupTzOffsetMin(ev.dtstartTzid, tzOffsets) : null;
-      // Include yesterday (-1) in case an overnight meeting spans past midnight into today
+      // Include yesterday (-1) in case an overnight meeting spans past midnight into today;
+      // use calendar-day arithmetic so 23h/25h DST transitions never duplicate or skip a day.
       for (var dOff = -1; dOff <= 1; dOff++) {
-        var targetDay = new Date(todayMs + dOff * 86400000);
+        var targetDay = new Date(
+          nowDate.getFullYear(),
+          nowDate.getMonth(),
+          nowDate.getDate() + dOff,
+          0, 0, 0
+        );
         var occ;
         if (activeTzOff !== null && ev.dtstartWall && !ev.dtstartWall.isUtc) {
           // DST-accurate wall-clock conversion in the event's own timezone

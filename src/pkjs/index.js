@@ -34,6 +34,19 @@ var DEFAULT_SETTINGS = {
 var msgInFlight = false;
 var queuedPayload = null;
 var RETRY_DELAYS_MS = [800, 2000, 4500];
+var APP_MSG_WATCHDOG_MS = 10000;
+
+function isFiniteNum(v) {
+  return typeof v === 'number' && isFinite(v);
+}
+
+function isValidCoord(val, maxAbs) {
+  if (val === '' || val === null || typeof val === 'undefined') return false;
+  var s = String(val).replace(/^\s+|\s+$/g, '');
+  if (!s) return false;
+  var n = Number(s);
+  return !isNaN(n) && isFinite(n) && Math.abs(n) <= maxAbs;
+}
 
 // Sync generation counter & overlap guard so stale responses never overwrite newer saves
 var syncGen = 0;
@@ -142,8 +155,8 @@ function loadCachedGps() {
     var raw = localStorage.getItem(LAST_GPS_KEY);
     if (raw) {
       var parsed = JSON.parse(raw);
-      if (parsed && parsed.lat && parsed.lon) {
-        return parsed;
+      if (parsed && isValidCoord(parsed.lat, 90) && isValidCoord(parsed.lon, 180)) {
+        return { lat: String(parsed.lat), lon: String(parsed.lon) };
       }
     }
   } catch (e) {
@@ -250,28 +263,68 @@ function formatShortTime(d) {
 }
 
 function httpGet(url, onOk, onErr, timeoutMs) {
+  var limit = timeoutMs || 15000;
+  var settled = false;
   var xhr = new XMLHttpRequest();
-  xhr.open('GET', url, true);
-  xhr.timeout = timeoutMs || 15000;
-  xhr.onload = function() {
-    if (xhr.status >= 200 && xhr.status < 300) {
-      onOk(xhr.responseText);
-    } else {
-      // Treat 5xx / 429 as transient so retry & cache fallback can recover cleanly
-      var isPermanent = (xhr.status >= 400 && xhr.status < 500 && xhr.status !== 408 && xhr.status !== 429);
-      onErr('HTTP ' + xhr.status, isPermanent);
+  var watchdog = null;
+
+  function clearWatchdog() {
+    if (watchdog !== null) {
+      clearTimeout(watchdog);
+      watchdog = null;
     }
-  };
-  xhr.onerror = function() { onErr('Network error', false); };
-  xhr.ontimeout = function() { onErr('Timed out', false); };
-  xhr.send();
+  }
+
+  function finishOk(body) {
+    if (settled) return;
+    settled = true;
+    clearWatchdog();
+    onOk(body);
+  }
+
+  function finishErr(msg, isPermanent) {
+    if (settled) return;
+    settled = true;
+    clearWatchdog();
+    onErr(msg, !!isPermanent);
+  }
+
+  watchdog = setTimeout(function() {
+    if (settled) return;
+    try { xhr.abort(); } catch (e) { /* ignore */ }
+    finishErr('Timed out', false);
+  }, limit + 1500);
+
+  try {
+    xhr.open('GET', url, true);
+    xhr.timeout = limit;
+    xhr.onload = function() {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        finishOk(xhr.responseText);
+      } else if (xhr.status === 0) {
+        finishErr('Network error', false);
+      } else {
+        // Treat 5xx / 429 / 408 as transient so retry & cache fallback can recover cleanly
+        var isPermanent = (xhr.status >= 400 && xhr.status < 500 && xhr.status !== 408 && xhr.status !== 429);
+        finishErr('HTTP ' + xhr.status, isPermanent);
+      }
+    };
+    xhr.onerror = function() { finishErr('Network error', false); };
+    xhr.ontimeout = function() { finishErr('Timed out', false); };
+    xhr.send();
+  } catch (err) {
+    finishErr('Request error: ' + err, false);
+  }
 }
 
 function parseIsoTimeToMinutes(isoStr) {
-  if (!isoStr) return 0;
-  var m = isoStr.match(/T(\d{2}):(\d{2})/);
-  if (!m) return 0;
-  return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+  if (!isoStr) return null;
+  var m = String(isoStr).match(/T(\d{2}):(\d{2})/);
+  if (!m) return null;
+  var h = parseInt(m[1], 10);
+  var min = parseInt(m[2], 10);
+  if (isNaN(h) || isNaN(min) || h < 0 || h > 23 || min < 0 || min > 59) return null;
+  return h * 60 + min;
 }
 
 function buildDemoEvents(nowDate) {
@@ -316,15 +369,36 @@ function flushAppMessageQueue() {
   msgInFlight = true;
 
   function attemptSend(tries) {
+    var done = false;
+    var guard = setTimeout(function() {
+      if (done) return;
+      done = true;
+      console.log('Horizon: AppMessage watchdog timed out (try ' + tries + ')');
+      if (tries < RETRY_DELAYS_MS.length) {
+        setTimeout(function() {
+          attemptSend(tries + 1);
+        }, RETRY_DELAYS_MS[tries]);
+      } else {
+        msgInFlight = false;
+        flushAppMessageQueue();
+      }
+    }, APP_MSG_WATCHDOG_MS);
+
     try {
       Pebble.sendAppMessage(
         payload,
         function() {
+          if (done) return;
+          done = true;
+          clearTimeout(guard);
           console.log('Horizon: synced to watch');
           msgInFlight = false;
           flushAppMessageQueue();
         },
         function(e) {
+          if (done) return;
+          done = true;
+          clearTimeout(guard);
           console.log('Horizon: AppMessage failed (try ' + tries + '): ' + JSON.stringify(e));
           if (tries < RETRY_DELAYS_MS.length) {
             setTimeout(function() {
@@ -337,6 +411,9 @@ function flushAppMessageQueue() {
         }
       );
     } catch (err) {
+      if (done) return;
+      done = true;
+      clearTimeout(guard);
       console.log('Horizon: AppMessage threw: ' + err);
       msgInFlight = false;
       flushAppMessageQueue();
@@ -356,6 +433,12 @@ function enqueueAppMessage(payload) {
       queuedPayload[k] = payload[k];
     }
   }
+  // Drop stale event arrays if a newer empty-calendar update overwrote a queued non-empty one
+  if (payload.hasOwnProperty(keys.EventCount) && payload[keys.EventCount] === 0) {
+    delete queuedPayload[keys.EventTimes];
+    delete queuedPayload[keys.EventMeta];
+    delete queuedPayload[keys.EventTitles];
+  }
   flushAppMessageQueue();
 }
 
@@ -369,44 +452,66 @@ function fetchWeather(lat, lon, done) {
     '&timezone=auto' +
     '&forecast_days=2';
 
-  httpGet(url, function(body) {
-    try {
-      var data = JSON.parse(body);
-      var out = {};
-      if (data.current) {
-        out.tempC = Math.round(data.current.temperature_2m);
-        out.weatherCode = data.current.weather_code | 0;
+  function runFetch(attempt) {
+    httpGet(url, function(body) {
+      try {
+        var data = JSON.parse(body);
+        if (!data || data.error) {
+          console.log('Horizon: weather API error: ' + (data && data.reason ? data.reason : 'empty response'));
+          done(null);
+          return;
+        }
+        var out = {};
+        if (data.current) {
+          if (isFiniteNum(data.current.temperature_2m)) {
+            out.tempC = Math.round(data.current.temperature_2m);
+          }
+          if (isFiniteNum(data.current.weather_code)) {
+            out.weatherCode = Math.max(0, Math.min(255, data.current.weather_code | 0));
+          }
+        }
+        if (data.daily) {
+          var sr = (data.daily.sunrise && data.daily.sunrise.length > 0)
+            ? parseIsoTimeToMinutes(data.daily.sunrise[0]) : null;
+          var ss = (data.daily.sunset && data.daily.sunset.length > 0)
+            ? parseIsoTimeToMinutes(data.daily.sunset[0]) : null;
+          if (sr !== null && ss !== null && ss > sr) {
+            out.sunriseMin = sr;
+            out.sunsetMin = ss;
+          }
+          if (data.daily.temperature_2m_max && data.daily.temperature_2m_max.length > 0 &&
+              isFiniteNum(data.daily.temperature_2m_max[0])) {
+            out.tempHighC = Math.round(data.daily.temperature_2m_max[0]);
+          }
+          if (data.daily.temperature_2m_min && data.daily.temperature_2m_min.length > 0 &&
+              isFiniteNum(data.daily.temperature_2m_min[0])) {
+            out.tempLowC = Math.round(data.daily.temperature_2m_min[0]);
+          }
+        }
+        var precip = [];
+        var src = (data.hourly && data.hourly.precipitation_probability) || [];
+        for (var i = 0; i < 36; i++) {
+          var rawP = i < src.length ? src[i] : null;
+          var v = isFiniteNum(rawP) ? Math.round(rawP) : 0;
+          precip.push(Math.max(0, Math.min(100, v)));
+        }
+        out.precip = precip;
+        done(out);
+      } catch (e) {
+        console.log('Horizon: weather JSON parse error: ' + e);
+        done(null);
       }
-      if (data.daily) {
-        if (data.daily.sunrise && data.daily.sunrise.length > 0) {
-          out.sunriseMin = parseIsoTimeToMinutes(data.daily.sunrise[0]);
-        }
-        if (data.daily.sunset && data.daily.sunset.length > 0) {
-          out.sunsetMin = parseIsoTimeToMinutes(data.daily.sunset[0]);
-        }
-        if (data.daily.temperature_2m_max && data.daily.temperature_2m_max.length > 0) {
-          out.tempHighC = Math.round(data.daily.temperature_2m_max[0]);
-        }
-        if (data.daily.temperature_2m_min && data.daily.temperature_2m_min.length > 0) {
-          out.tempLowC = Math.round(data.daily.temperature_2m_min[0]);
-        }
+    }, function(err, isPermanent) {
+      console.log('Horizon: weather fetch error (try ' + attempt + '): ' + err);
+      if (!isPermanent && attempt < 1) {
+        setTimeout(function() { runFetch(attempt + 1); }, 1500);
+        return;
       }
-      var precip = [];
-      var src = (data.hourly && data.hourly.precipitation_probability) || [];
-      for (var i = 0; i < 36; i++) {
-        var v = i < src.length && src[i] !== null ? Math.round(src[i]) : 0;
-        precip.push(Math.max(0, Math.min(100, v)));
-      }
-      out.precip = precip;
-      done(out);
-    } catch (e) {
-      console.log('Horizon: weather JSON parse error: ' + e);
       done(null);
-    }
-  }, function(err) {
-    console.log('Horizon: weather fetch error: ' + err);
-    done(null);
-  });
+    });
+  }
+
+  runFetch(0);
 }
 
 function fetchSingleCalendar(url, calIdx, now, fromSave, calCache, done) {
@@ -584,22 +689,20 @@ function fetchCalendars(settings, fromSave, done) {
   }
 }
 
-function isValidCoord(val, maxAbs) {
-  if (val === '' || val === null || typeof val === 'undefined') return false;
-  var n = parseFloat(val);
-  return !isNaN(n) && isFinite(n) && Math.abs(n) <= maxAbs;
-}
-
 function resolveCoords(settings, cb) {
   var hasManual = isValidCoord(settings.lat, 90) && isValidCoord(settings.lon, 180);
-  if (!settings.useGps && hasManual) {
-    cb(String(settings.lat), String(settings.lon));
+  if (!settings.useGps) {
+    if (hasManual) {
+      cb(String(settings.lat).replace(/^\s+|\s+$/g, ''), String(settings.lon).replace(/^\s+|\s+$/g, ''));
+    } else {
+      cb(null, null);
+    }
     return;
   }
 
   function fallback() {
     if (hasManual) {
-      cb(String(settings.lat), String(settings.lon));
+      cb(String(settings.lat).replace(/^\s+|\s+$/g, ''), String(settings.lon).replace(/^\s+|\s+$/g, ''));
       return;
     }
     var cached = loadCachedGps();
@@ -698,17 +801,16 @@ function syncAll(includeSettings, fromSave) {
     }
     fetchWeather(lat, lon, function(w) {
       if (myGen !== syncGen) return;
+      if (!w) return;
       var wPayload = {};
       wPayload[keys.LocationMissing] = 0;
-      if (w) {
-        if (typeof w.tempC === 'number') wPayload[keys.WeatherTemp] = w.tempC;
-        if (typeof w.tempHighC === 'number') wPayload[keys.WeatherHigh] = w.tempHighC;
-        if (typeof w.tempLowC === 'number') wPayload[keys.WeatherLow] = w.tempLowC;
-        if (typeof w.weatherCode === 'number') wPayload[keys.WeatherCode] = w.weatherCode;
-        if (typeof w.sunriseMin === 'number') wPayload[keys.SunriseMin] = w.sunriseMin;
-        if (typeof w.sunsetMin === 'number') wPayload[keys.SunsetMin] = w.sunsetMin;
-        if (w.precip && w.precip.length) wPayload[keys.PrecipData] = w.precip;
-      }
+      if (isFiniteNum(w.tempC)) wPayload[keys.WeatherTemp] = w.tempC;
+      if (isFiniteNum(w.tempHighC)) wPayload[keys.WeatherHigh] = w.tempHighC;
+      if (isFiniteNum(w.tempLowC)) wPayload[keys.WeatherLow] = w.tempLowC;
+      if (isFiniteNum(w.weatherCode)) wPayload[keys.WeatherCode] = w.weatherCode;
+      if (isFiniteNum(w.sunriseMin)) wPayload[keys.SunriseMin] = w.sunriseMin;
+      if (isFiniteNum(w.sunsetMin)) wPayload[keys.SunsetMin] = w.sunsetMin;
+      if (w.precip && w.precip.length) wPayload[keys.PrecipData] = w.precip;
       enqueueAppMessage(wPayload);
     });
   });
@@ -756,12 +858,16 @@ function parseWebviewResponse(raw) {
 }
 
 Pebble.addEventListener('webviewclosed', function(e) {
-  if (!e || !e.response) {
-    console.log('Horizon: webview closed empty');
+  if (!e || !e.response || e.response === 'CANCELLED') {
+    console.log('Horizon: webview closed without changes');
     return;
   }
   try {
     var updated = parseWebviewResponse(e.response);
+    if (!updated || typeof updated !== 'object') {
+      console.log('Horizon: ignoring non-object config payload');
+      return;
+    }
     var current = loadSettings();
     for (var k in updated) {
       if (updated.hasOwnProperty(k)) {

@@ -127,10 +127,12 @@ void horizon_state_refresh_health_detail(HorizonState *state);
 void horizon_state_apply_demo_preview(HorizonState *state, int now_min);
 
 bool horizon_state_has_fresh_weather(const HorizonState *state, time_t now);
+bool horizon_state_events_valid_for_day(const HorizonState *state, time_t today);
 bool horizon_state_events_valid_today(const HorizonState *state);
 bool horizon_state_is_dark(const HorizonState *state, int now_min);
 int horizon_state_convert_temp(const HorizonState *state, int16_t temp_c);
 int horizon_state_display_temp(const HorizonState *state);
+uint8_t horizon_state_precip_at_minute_for_day(const HorizonState *state, time_t today, int minute_of_day);
 uint8_t horizon_state_precip_at_minute(const HorizonState *state, int minute_of_day);
 const char *horizon_state_weather_label(uint8_t wmo_code);
 void horizon_state_format_clock_min(int total_min, char *buf, size_t len);

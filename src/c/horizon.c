@@ -6,6 +6,9 @@
 
 #define FLICK_REVERT_MS 15000
 #define BADGE_HIDE_MS   4000
+#define BT_DEBOUNCE_MS  2500
+#define REFRESH_RETRY_MS 3000
+#define REFRESH_RETRY_MAX 2
 #define WEATHER_REFRESH_MINUTES 30
 
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
@@ -17,7 +20,12 @@ static Layer *s_canvas_layer;
 static HorizonState s_state;
 static AppTimer *s_flick_revert_timer;
 static AppTimer *s_badge_timer;
+static AppTimer *s_bt_debounce_timer;
+static AppTimer *s_refresh_retry_timer;
+static uint8_t s_refresh_retries;
 static bool s_flick_subscribed;
+static bool s_initial_tick_seen;
+static bool s_bt_settled_connected;
 
 #if defined(HORIZON_HAS_TOUCH)
 static bool s_touch_subscribed;
@@ -134,32 +142,96 @@ static void prv_sync_flick_subscription(void) {
   }
 }
 
-static void prv_request_js_refresh(void) {
-  DictionaryIterator *iter = NULL;
-  if (app_message_outbox_begin(&iter) == APP_MSG_OK && iter) {
-    dict_write_int32(iter, MESSAGE_KEY_RequestRefresh, 1);
-    app_message_outbox_send();
+static void prv_cancel_refresh_retry(void) {
+  if (s_refresh_retry_timer) {
+    app_timer_cancel(s_refresh_retry_timer);
+    s_refresh_retry_timer = NULL;
+  }
+  s_refresh_retries = 0;
+}
+
+static bool prv_can_switch_modes(void) {
+#if defined(HORIZON_HAS_TOUCH)
+  return s_state.settings.flick_enabled || s_state.settings.touch_enabled;
+#else
+  return s_state.settings.flick_enabled;
+#endif
+}
+
+static void prv_enforce_mode_switch_availability(void) {
+  if (!prv_can_switch_modes()) {
+    prv_cancel_mode_timers();
+    s_state.mode = (HorizonMode)s_state.settings.default_mode;
+    s_state.show_mode_badge = false;
   }
 }
 
-static void prv_parse_event_titles(const char *packed, uint8_t count) {
-  const char *p = packed;
+static void prv_request_js_refresh(void);
+
+static void prv_refresh_retry_cb(void *data) {
+  (void)data;
+  s_refresh_retry_timer = NULL;
+  if (s_state.bt_connected) {
+    prv_request_js_refresh();
+  }
+}
+
+static void prv_schedule_refresh_retry(void) {
+  if (s_refresh_retry_timer || s_refresh_retries >= REFRESH_RETRY_MAX || !s_state.bt_connected) {
+    return;
+  }
+  s_refresh_retries++;
+  s_refresh_retry_timer = app_timer_register(REFRESH_RETRY_MS, prv_refresh_retry_cb, NULL);
+}
+
+static void prv_request_js_refresh(void) {
+  DictionaryIterator *iter = NULL;
+  AppMessageResult res = app_message_outbox_begin(&iter);
+  if (res == APP_MSG_OK && iter) {
+    dict_write_int32(iter, MESSAGE_KEY_RequestRefresh, 1);
+    if (app_message_outbox_send() != APP_MSG_OK) {
+      prv_schedule_refresh_retry();
+    }
+  } else if (res == APP_MSG_BUSY) {
+    prv_schedule_refresh_retry();
+  }
+}
+
+static void prv_parse_event_titles(const char *packed, size_t packed_len, uint8_t count) {
+  size_t pos = 0;
   for (uint8_t i = 0; i < count && i < HORIZON_MAX_EVENTS; i++) {
     char *dst = s_state.events.items[i].title;
     size_t len = 0;
-    while (*p != '\0' && *p != '|') {
+    bool truncated = false;
+    bool split_utf8 = false;
+    while (pos < packed_len && packed[pos] != '\0' && packed[pos] != '|') {
       if (len < HORIZON_EVENT_TITLE_LEN - 1) {
-        dst[len++] = *p;
+        dst[len++] = packed[pos];
+      } else if (!truncated) {
+        truncated = true;
+        split_utf8 = (((unsigned char)packed[pos] & 0xC0) == 0x80);
       }
-      p++;
+      pos++;
+    }
+    // Only back up if truncation actually cut mid-character (first dropped byte was a continuation byte)
+    if (split_utf8) {
+      while (len > 0 && (((unsigned char)dst[len - 1] & 0xC0) == 0x80)) {
+        len--;
+      }
+      if (len > 0 && (((unsigned char)dst[len - 1] & 0xC0) == 0xC0)) {
+        len--;
+      }
     }
     dst[len] = '\0';
-    if (*p == '|') p++;
+    if (pos < packed_len && packed[pos] == '|') {
+      pos++;
+    }
   }
 }
 
 static void prv_inbox_received(DictionaryIterator *iter, void *context) {
   (void)context;
+  prv_cancel_refresh_retry();
   bool weather_dirty = false;
   bool events_dirty = false;
   bool settings_dirty = false;
@@ -202,23 +274,42 @@ static void prv_inbox_received(DictionaryIterator *iter, void *context) {
   }
 
   Tuple *t_sr = dict_find(iter, MESSAGE_KEY_SunriseMin);
-  if (t_sr) {
-    s_state.weather.sunrise_min = (uint16_t)t_sr->value->int32;
-    weather_dirty = true;
-  }
-
   Tuple *t_ss = dict_find(iter, MESSAGE_KEY_SunsetMin);
-  if (t_ss) {
-    s_state.weather.sunset_min = (uint16_t)t_ss->value->int32;
-    weather_dirty = true;
+  if (t_sr && t_ss) {
+    int32_t sr = t_sr->value->int32;
+    int32_t ss = t_ss->value->int32;
+    if (sr >= 0 && sr < 1440 && ss > sr && ss < 1440) {
+      s_state.weather.sunrise_min = (uint16_t)sr;
+      s_state.weather.sunset_min = (uint16_t)ss;
+      weather_dirty = true;
+    }
+  } else {
+    if (t_sr) {
+      int32_t sr = t_sr->value->int32;
+      if (sr >= 0 && sr < 1440) {
+        s_state.weather.sunrise_min = (uint16_t)sr;
+        weather_dirty = true;
+      }
+    }
+    if (t_ss) {
+      int32_t ss = t_ss->value->int32;
+      if (ss >= 0 && ss < 1440) {
+        s_state.weather.sunset_min = (uint16_t)ss;
+        weather_dirty = true;
+      }
+    }
   }
 
   Tuple *t_precip = dict_find(iter, MESSAGE_KEY_PrecipData);
   if (t_precip && t_precip->length > 0) {
     size_t n = t_precip->length;
     if (n > HORIZON_PRECIP_HOURS) n = HORIZON_PRECIP_HOURS;
+    const uint8_t *src = t_precip->value->data;
     memset(s_state.weather.precip, 0, sizeof(s_state.weather.precip));
-    memcpy(s_state.weather.precip, t_precip->value->data, n);
+    for (size_t i = 0; i < n; i++) {
+      uint8_t v = src[i];
+      s_state.weather.precip[i] = (v > 100) ? 100 : v;
+    }
     s_state.weather.day_start = today;
     weather_dirty = true;
   }
@@ -284,6 +375,7 @@ static void prv_inbox_received(DictionaryIterator *iter, void *context) {
 #if defined(HORIZON_HAS_TOUCH)
     prv_sync_touch_subscription();
 #endif
+    prv_enforce_mode_switch_availability();
     settings_dirty = true;
   }
 
@@ -309,11 +401,7 @@ static void prv_inbox_received(DictionaryIterator *iter, void *context) {
   if (t_flick) {
     s_state.settings.flick_enabled = (t_flick->value->int32 != 0);
     prv_sync_flick_subscription();
-    if (!s_state.settings.flick_enabled && !s_state.settings.touch_enabled) {
-      prv_cancel_mode_timers();
-      s_state.mode = (HorizonMode)s_state.settings.default_mode;
-      s_state.show_mode_badge = false;
-    }
+    prv_enforce_mode_switch_availability();
     settings_dirty = true;
   }
 
@@ -334,40 +422,62 @@ static void prv_inbox_received(DictionaryIterator *iter, void *context) {
     int32_t cnt = t_ev_cnt->value->int32;
     if (cnt < 0) cnt = 0;
     if (cnt > HORIZON_MAX_EVENTS) cnt = HORIZON_MAX_EVENTS;
-    s_state.events.count = (uint8_t)cnt;
+
+    memset(s_state.events.items, 0, sizeof(s_state.events.items));
     s_state.events.is_demo = false;
     s_state.events.day_start = today;
 
-    Tuple *t_ev_times = dict_find(iter, MESSAGE_KEY_EventTimes);
-    if (t_ev_times && t_ev_times->length >= (uint16_t)(cnt * 4)) {
-      const uint8_t *b = t_ev_times->value->data;
-      for (int i = 0; i < cnt; i++) {
-        uint16_t s_min = (uint16_t)(b[i * 4] | (b[i * 4 + 1] << 8));
-        uint16_t e_min = (uint16_t)(b[i * 4 + 2] | (b[i * 4 + 3] << 8));
-        s_state.events.items[i].start_min = s_min;
-        s_state.events.items[i].end_min = e_min;
-        s_state.events.items[i].meta = 0;
+    if (cnt > 0) {
+      Tuple *t_ev_times = dict_find(iter, MESSAGE_KEY_EventTimes);
+      if (t_ev_times) {
+        int32_t avail = (int32_t)(t_ev_times->length / 4);
+        if (avail < cnt) cnt = avail;
+        const uint8_t *b = t_ev_times->value->data;
+        for (int i = 0; i < cnt; i++) {
+          uint16_t s_min = (uint16_t)(b[i * 4] | (b[i * 4 + 1] << 8));
+          uint16_t e_min = (uint16_t)(b[i * 4 + 2] | (b[i * 4 + 3] << 8));
+          if (s_min > 2160) s_min = 2160;
+          if (e_min > 2160) e_min = 2160;
+          if (e_min <= s_min) {
+            e_min = (s_min + 15 <= 2160) ? (uint16_t)(s_min + 15) : 2160;
+          }
+          s_state.events.items[i].start_min = s_min;
+          s_state.events.items[i].end_min = e_min;
+          s_state.events.items[i].meta = 0;
+        }
+      } else {
+        cnt = 0;
+      }
+
+      if (cnt > 0) {
+        Tuple *t_ev_meta = dict_find(iter, MESSAGE_KEY_EventMeta);
+        if (t_ev_meta && t_ev_meta->length > 0) {
+          int32_t m_cnt = (t_ev_meta->length < (uint16_t)cnt) ? (int32_t)t_ev_meta->length : cnt;
+          const uint8_t *m = t_ev_meta->value->data;
+          for (int i = 0; i < m_cnt; i++) {
+            s_state.events.items[i].meta = m[i];
+          }
+        }
+
+        Tuple *t_ev_titles = dict_find(iter, MESSAGE_KEY_EventTitles);
+        if (t_ev_titles && t_ev_titles->length > 0) {
+          prv_parse_event_titles(t_ev_titles->value->cstring, t_ev_titles->length, (uint8_t)cnt);
+        }
       }
     }
 
-    Tuple *t_ev_meta = dict_find(iter, MESSAGE_KEY_EventMeta);
-    if (t_ev_meta && t_ev_meta->length >= (uint16_t)cnt) {
-      const uint8_t *m = t_ev_meta->value->data;
-      for (int i = 0; i < cnt; i++) {
-        s_state.events.items[i].meta = m[i];
-      }
-    }
-
-    Tuple *t_ev_titles = dict_find(iter, MESSAGE_KEY_EventTitles);
-    if (t_ev_titles) {
-      prv_parse_event_titles(t_ev_titles->value->cstring, (uint8_t)cnt);
-    }
+    s_state.events.count = (uint8_t)cnt;
     events_dirty = true;
+  }
+
+  // Persist cleared real events before demo preview overlays is_demo=true
+  if (events_dirty) {
+    horizon_state_save_events(&s_state);
   }
 
   if (settings_dirty || (events_dirty && s_state.events.count == 0)) {
     struct tm *t = localtime(&now);
-    int now_min = t->tm_hour * 60 + t->tm_min;
+    int now_min = t ? (t->tm_hour * 60 + t->tm_min) : 0;
     horizon_state_apply_demo_preview(&s_state, now_min);
   }
 
@@ -376,9 +486,6 @@ static void prv_inbox_received(DictionaryIterator *iter, void *context) {
   }
   if (weather_dirty) {
     horizon_state_save_weather(&s_state);
-  }
-  if (events_dirty) {
-    horizon_state_save_events(&s_state);
   }
 
   prv_mark_dirty();
@@ -393,6 +500,9 @@ static void prv_outbox_failed(DictionaryIterator *iter, AppMessageResult reason,
   (void)iter;
   (void)context;
   APP_LOG(APP_LOG_LEVEL_WARNING, "Horizon outbox failed: %d", (int)reason);
+  if (reason == APP_MSG_BUSY || reason == APP_MSG_SEND_TIMEOUT) {
+    prv_schedule_refresh_retry();
+  }
 }
 
 static void prv_tap_handler(AccelAxisType axis, int32_t direction) {
@@ -404,6 +514,13 @@ static void prv_tap_handler(AccelAxisType axis, int32_t direction) {
 
 static void prv_tick_handler(struct tm *tick_time, TimeUnits units_changed) {
   (void)units_changed;
+
+  // tick_timer_service_subscribe fires synchronously on launch; skip chimes & duplicate JS refresh
+  if (!s_initial_tick_seen) {
+    s_initial_tick_seen = true;
+    prv_mark_dirty();
+    return;
+  }
 
 #if !defined(PBL_PLATFORM_APLITE)
   bool was_quiet = s_state.quiet_time;
@@ -446,16 +563,35 @@ static void prv_battery_handler(BatteryChargeState charge) {
   prv_mark_dirty();
 }
 
-static void prv_connection_handler(bool connected) {
-  bool was_connected = s_state.bt_connected;
-  s_state.bt_connected = connected;
+static void prv_bt_debounce_cb(void *data) {
+  (void)data;
+  s_bt_debounce_timer = NULL;
 
-  if (was_connected && !connected && s_state.settings.bt_vibe && !s_state.quiet_time) {
-    vibes_double_pulse();
-  } else if (!was_connected && connected) {
+  bool connected = s_state.bt_connected;
+  if (connected == s_bt_settled_connected) {
+    return;
+  }
+  s_bt_settled_connected = connected;
+
+  if (!connected) {
+    prv_cancel_refresh_retry();
+    if (s_state.settings.bt_vibe && !s_state.quiet_time) {
+      vibes_double_pulse();
+    }
+  } else if (!s_state.quiet_time) {
     prv_request_js_refresh();
   }
+}
 
+static void prv_connection_handler(bool connected) {
+  s_state.bt_connected = connected;
+  if (s_bt_debounce_timer) {
+    app_timer_cancel(s_bt_debounce_timer);
+    s_bt_debounce_timer = NULL;
+  }
+  if (connected != s_bt_settled_connected) {
+    s_bt_debounce_timer = app_timer_register(BT_DEBOUNCE_MS, prv_bt_debounce_cb, NULL);
+  }
   prv_mark_dirty();
 }
 
@@ -518,9 +654,15 @@ static void prv_window_unload(Window *window) {
 }
 
 static void prv_init(void) {
+  s_initial_tick_seen = false;
+  s_refresh_retries = 0;
   horizon_state_init(&s_state);
+  s_bt_settled_connected = s_state.bt_connected;
 
   s_window = window_create();
+  if (!s_window) {
+    return;
+  }
   window_set_window_handlers(s_window, (WindowHandlers) {
     .load = prv_window_load,
     .unload = prv_window_unload,
@@ -545,11 +687,26 @@ static void prv_init(void) {
   app_message_register_inbox_received(prv_inbox_received);
   app_message_register_inbox_dropped(prv_inbox_dropped);
   app_message_register_outbox_failed(prv_outbox_failed);
-  app_message_open(1024, 128);
+  AppMessageResult am_res = app_message_open(1024, 128);
+  if (am_res != APP_MSG_OK) {
+    am_res = app_message_open(768, 128);
+  }
+  if (am_res != APP_MSG_OK) {
+    am_res = app_message_open(512, 64);
+  }
+  if (am_res != APP_MSG_OK) {
+    APP_LOG(APP_LOG_LEVEL_ERROR, "Horizon app_message_open failed: %d", (int)am_res);
+  }
 }
 
 static void prv_deinit(void) {
   prv_cancel_mode_timers();
+  prv_cancel_refresh_retry();
+  if (s_bt_debounce_timer) {
+    app_timer_cancel(s_bt_debounce_timer);
+    s_bt_debounce_timer = NULL;
+  }
+  app_message_deregister_callbacks();
 #if defined(HORIZON_HAS_TOUCH)
   if (s_touch_subscribed) {
     touch_service_unsubscribe();
@@ -566,7 +723,10 @@ static void prv_deinit(void) {
   connection_service_unsubscribe();
   battery_state_service_unsubscribe();
   tick_timer_service_unsubscribe();
-  window_destroy(s_window);
+  if (s_window) {
+    window_destroy(s_window);
+    s_window = NULL;
+  }
 }
 
 int main(void) {

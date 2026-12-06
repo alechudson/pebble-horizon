@@ -60,15 +60,18 @@ bool horizon_state_has_fresh_weather(const HorizonState *state, time_t now) {
   return true;
 }
 
-bool horizon_state_events_valid_today(const HorizonState *state) {
+bool horizon_state_events_valid_for_day(const HorizonState *state, time_t today) {
   if (state->events.count == 0) {
     return false;
   }
   if (state->events.is_demo) {
     return state->settings.demo_events;
   }
-  time_t today = time_start_of_today();
   return state->events.day_start == today;
+}
+
+bool horizon_state_events_valid_today(const HorizonState *state) {
+  return horizon_state_events_valid_for_day(state, time_start_of_today());
 }
 
 void horizon_state_apply_demo_preview(HorizonState *state, int now_min) {
@@ -149,6 +152,16 @@ void horizon_state_init(HorizonState *state) {
     HorizonWeather loaded;
     if (persist_read_data(PERSIST_KEY_WEATHER, &loaded, sizeof(loaded)) == (int)sizeof(loaded) &&
         loaded.version == STATE_SCHEMA_VERSION) {
+      if (loaded.sunrise_min >= 1440 || loaded.sunset_min >= 1440 ||
+          loaded.sunset_min <= loaded.sunrise_min) {
+        loaded.sunrise_min = 7 * 60;
+        loaded.sunset_min = 18 * 60;
+      }
+      for (int i = 0; i < HORIZON_PRECIP_HOURS; i++) {
+        if (loaded.precip[i] > 100) {
+          loaded.precip[i] = 100;
+        }
+      }
       state->weather = loaded;
     }
   }
@@ -160,10 +173,22 @@ void horizon_state_init(HorizonState *state) {
         loaded.count <= HORIZON_MAX_EVENTS &&
         !loaded.is_demo &&
         loaded.day_start == time_start_of_today()) {
+      for (uint8_t i = 0; i < loaded.count; i++) {
+        loaded.items[i].title[HORIZON_EVENT_TITLE_LEN - 1] = '\0';
+      }
       state->events = loaded;
     }
   }
 
+  if (state->settings.theme > HORIZON_THEME_AUTO_SOLAR) {
+    state->settings.theme = HORIZON_THEME_AUTO_QT;
+  }
+  if (state->settings.palette >= HORIZON_PALETTE_COUNT) {
+    state->settings.palette = HORIZON_PALETTE_HORIZON;
+  }
+  if (state->settings.clock_style >= HORIZON_CLOCK_COUNT) {
+    state->settings.clock_style = HORIZON_CLOCK_MODERN;
+  }
   if (state->settings.default_mode >= HORIZON_MODE_COUNT) {
     state->settings.default_mode = HORIZON_MODE_12H;
   }
@@ -182,7 +207,7 @@ void horizon_state_init(HorizonState *state) {
 
   time_t now = time(NULL);
   struct tm *t = localtime(&now);
-  int now_min = t->tm_hour * 60 + t->tm_min;
+  int now_min = t ? (t->tm_hour * 60 + t->tm_min) : 0;
   horizon_state_apply_demo_preview(state, now_min);
   if (state->mode == HORIZON_MODE_THIRD) {
     horizon_state_refresh_health_detail(state);
@@ -228,18 +253,25 @@ void horizon_state_refresh_health_detail(HorizonState *state) {
   time_t now = time(NULL);
   time_t start_of_day = time_start_of_today();
   struct tm *t = localtime(&now);
+  if (!t) {
+    return;
+  }
   int cur_hour = t->tm_hour;
   uint16_t max_h = 200;
 
   for (int h = 0; h < 24; h++) {
-    if (h > cur_hour) {
+    time_t h_start = start_of_day + h * SECONDS_PER_HOUR;
+    if (h > cur_hour || h_start >= now) {
       state->hourly_steps[h] = 0;
       continue;
     }
-    time_t h_start = start_of_day + h * SECONDS_PER_HOUR;
     time_t h_end = h_start + SECONDS_PER_HOUR - 1;
     if (h_end > now) {
       h_end = now;
+    }
+    if (h_end <= h_start) {
+      state->hourly_steps[h] = 0;
+      continue;
     }
     HealthServiceAccessibilityMask hm =
         health_service_metric_accessible(HealthMetricStepCount, h_start, h_end);
@@ -257,8 +289,9 @@ void horizon_state_refresh_health_detail(HorizonState *state) {
   }
   state->max_hourly_steps = max_h;
 
+  time_t hr_start = (now > 600) ? (now - 600) : 0;
   HealthServiceAccessibilityMask hr_mask =
-      health_service_metric_accessible(HealthMetricHeartRateBPM, now - 600, now);
+      health_service_metric_accessible(HealthMetricHeartRateBPM, hr_start, now);
   if (hr_mask & HealthServiceAccessibilityMaskAvailable) {
     state->heart_rate = (int32_t)health_service_peek_current_value(HealthMetricHeartRateBPM);
   } else {
@@ -301,12 +334,11 @@ int horizon_state_display_temp(const HorizonState *state) {
   return horizon_state_convert_temp(state, state->weather.temp_c);
 }
 
-uint8_t horizon_state_precip_at_minute(const HorizonState *state, int minute_of_day) {
+uint8_t horizon_state_precip_at_minute_for_day(const HorizonState *state, time_t today, int minute_of_day) {
   if (state->weather.day_start == 0) {
     return 0;
   }
 
-  time_t today = time_start_of_today();
   int32_t day_diff_min = (int32_t)((today - state->weather.day_start) / 60);
   if (day_diff_min < -60 || day_diff_min >= HORIZON_PRECIP_HOURS * 60) {
     return 0;
@@ -322,13 +354,23 @@ uint8_t horizon_state_precip_at_minute(const HorizonState *state, int minute_of_
     return 0;
   }
   if (h0 == HORIZON_PRECIP_HOURS - 1) {
-    return state->weather.precip[HORIZON_PRECIP_HOURS - 1];
+    uint8_t last = state->weather.precip[HORIZON_PRECIP_HOURS - 1];
+    return last > 100 ? 100 : last;
   }
   int p0 = state->weather.precip[h0];
   int p1 = state->weather.precip[h0 + 1];
+  if (p0 > 100) p0 = 100;
+  if (p1 > 100) p1 = 100;
   int32_t angle = (rem * (TRIG_MAX_ANGLE / 2)) / 60;
   int32_t mu = (TRIG_MAX_RATIO - cos_lookup(angle)) / 2;
-  return (uint8_t)(p0 + (((p1 - p0) * mu) / TRIG_MAX_RATIO));
+  int res = p0 + (((p1 - p0) * mu) / TRIG_MAX_RATIO);
+  if (res < 0) res = 0;
+  if (res > 100) res = 100;
+  return (uint8_t)res;
+}
+
+uint8_t horizon_state_precip_at_minute(const HorizonState *state, int minute_of_day) {
+  return horizon_state_precip_at_minute_for_day(state, time_start_of_today(), minute_of_day);
 }
 
 const char *horizon_state_weather_label(uint8_t wmo_code) {
@@ -412,9 +454,10 @@ static int prv_count_overlaps(const HorizonState *state, uint8_t target_idx) {
 void horizon_state_format_pill(const HorizonState *state, const struct tm *now_tm,
                                char *out_buf, size_t out_size, bool *out_urgent) {
   time_t now = time(NULL);
+  time_t today = time_start_of_today();
   int now_min = now_tm->tm_hour * 60 + now_tm->tm_min;
   bool fresh_weather = horizon_state_has_fresh_weather(state, now);
-  bool has_events = horizon_state_events_valid_today(state);
+  bool has_events = horizon_state_events_valid_for_day(state, today);
   *out_urgent = false;
 
   // Mode-specific override when user flicked to Agenda mode
@@ -504,13 +547,13 @@ void horizon_state_format_pill(const HorizonState *state, const struct tm *now_t
   }
 
   // Priority 3: Imminent rain (>= 40% within next 3 hours)
-  int cur_p = horizon_state_precip_at_minute(state, now_min);
+  int cur_p = horizon_state_precip_at_minute_for_day(state, today, now_min);
   if (cur_p >= 45) {
     snprintf(out_buf, out_size, "Rain now · %d%%", cur_p);
     return;
   }
   for (int dt = 15; dt <= 180; dt += 15) {
-    int p = horizon_state_precip_at_minute(state, now_min + dt);
+    int p = horizon_state_precip_at_minute_for_day(state, today, now_min + dt);
     if (p >= 40) {
       char dur[10];
       prv_format_duration(dt, dur, sizeof(dur));

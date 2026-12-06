@@ -297,7 +297,8 @@ static void prv_format_hour_label(int hour24, char *buf, size_t len) {
 static int prv_solar_y(int minute_of_day, uint16_t sunrise, uint16_t sunset,
                        int axis_y, int max_arc_h) {
   int m = ((minute_of_day % 1440) + 1440) % 1440;
-  if (sunset <= sunrise || m < (int)sunrise || m > (int)sunset) {
+  if (sunrise >= 1440 || sunset > 1440 || sunset <= sunrise ||
+      m < (int)sunrise || m > (int)sunset) {
     return axis_y - 2;
   }
   int span = (int)sunset - (int)sunrise;
@@ -310,7 +311,7 @@ static int prv_solar_y(int minute_of_day, uint16_t sunrise, uint16_t sunset,
 static void prv_draw_daylight_glow(GContext *ctx, const HorizonState *state,
                                    const HorizonPalette *pal,
                                    int plot_x, int plot_w, int axis_y, int max_arc_h,
-                                   int win_start, int win_span) {
+                                   int win_start, int win_span, time_t today) {
 #if defined(PBL_COLOR)
   uint16_t sr = state->weather.sunrise_min;
   uint16_t ss = state->weather.sunset_min;
@@ -323,7 +324,7 @@ static void prv_draw_daylight_glow(GContext *ctx, const HorizonState *state,
     if (m_mod <= (int)sr + 15 || m_mod >= (int)ss - 15) continue;
 
     // Keep glow subtle: skip columns covered by rain wave
-    if (horizon_state_precip_at_minute(state, m) >= 5) continue;
+    if (horizon_state_precip_at_minute_for_day(state, today, m) >= 5) continue;
 
     int arc_y = prv_solar_y(m_mod, sr, ss, axis_y, max_arc_h);
     int px = plot_x + dx;
@@ -334,18 +335,18 @@ static void prv_draw_daylight_glow(GContext *ctx, const HorizonState *state,
 #else
   (void)ctx; (void)state; (void)pal;
   (void)plot_x; (void)plot_w; (void)axis_y; (void)max_arc_h;
-  (void)win_start; (void)win_span;
+  (void)win_start; (void)win_span; (void)today;
 #endif
 }
 
 static void prv_draw_precip_wave(GContext *ctx, const HorizonState *state,
                                  const HorizonPalette *pal,
                                  int plot_x, int plot_w, int axis_y, int max_wave_h,
-                                 int win_start, int win_span) {
+                                 int win_start, int win_span, time_t today) {
   graphics_context_set_stroke_color(ctx, pal->rain_fill);
   for (int dx = 0; dx < plot_w; dx++) {
     int m = win_start + (dx * win_span) / plot_w;
-    uint8_t p = horizon_state_precip_at_minute(state, m);
+    uint8_t p = horizon_state_precip_at_minute_for_day(state, today, m);
     if (p < 5) continue;
 
     int wh = (p * max_wave_h) / 100;
@@ -374,7 +375,7 @@ static void prv_draw_precip_wave(GContext *ctx, const HorizonState *state,
   GPoint prev_pt = GPointZero;
   for (int dx = 0; dx < plot_w; dx += 2) {
     int m = win_start + (dx * win_span) / plot_w;
-    uint8_t p = horizon_state_precip_at_minute(state, m);
+    uint8_t p = horizon_state_precip_at_minute_for_day(state, today, m);
     if (p < 5) {
       has_prev = false;
       continue;
@@ -636,8 +637,8 @@ static void prv_draw_horizon_meta(GContext *ctx, const HorizonState *state,
 static void prv_draw_event_blocks(GContext *ctx, const HorizonState *state,
                                   const HorizonPalette *pal,
                                   int plot_x, int plot_w, int axis_y, int block_h,
-                                  int win_start, int win_span, int now_min) {
-  if (!horizon_state_events_valid_today(state)) {
+                                  int win_start, int win_span, int now_min, time_t today) {
+  if (!horizon_state_events_valid_for_day(state, today)) {
     return;
   }
 
@@ -791,7 +792,7 @@ static void prv_draw_axis_and_labels(GContext *ctx, const HorizonPalette *pal,
 static void prv_draw_agenda_ribbon(GContext *ctx, const HorizonState *state,
                                    const HorizonPalette *pal,
                                    int plot_x, int plot_w, int plot_top, int bottom_y,
-                                   int now_min, bool is_large, bool is_round) {
+                                   int now_min, bool is_large, bool is_round, time_t today) {
   int max_rows = (is_large && !is_round) ? 4 : 3;
   int row_h = is_large ? 22 : (is_round ? 17 : 20);
   GFont row_font = fonts_get_system_font(is_large ? FONT_KEY_GOTHIC_18 : FONT_KEY_GOTHIC_14);
@@ -800,7 +801,7 @@ static void prv_draw_agenda_ribbon(GContext *ctx, const HorizonState *state,
   int idxs[4];
   int shown = 0;
 
-  if (horizon_state_events_valid_today(state)) {
+  if (horizon_state_events_valid_for_day(state, today)) {
     // Pass 1: upcoming or in-progress timed events
     for (uint8_t i = 0; i < state->events.count && shown < max_rows; i++) {
       const HorizonEvent *ev = &state->events.items[i];
@@ -963,8 +964,12 @@ void horizon_draw_watchface(GContext *ctx, Layer *layer, const HorizonState *sta
 #endif
 
   time_t now = time(NULL);
-  struct tm *t = localtime(&now);
-  int now_min = t->tm_hour * 60 + t->tm_min;
+  struct tm *t_ptr = localtime(&now);
+  if (!t_ptr) return;
+  // Copy by value so subsequent time_start_of_today() calls can never clobber the static tm buffer
+  struct tm now_tm = *t_ptr;
+  time_t today = time_start_of_today();
+  int now_min = now_tm.tm_hour * 60 + now_tm.tm_min;
 
   bool is_round = PBL_IF_ROUND_ELSE(true, false);
   bool is_large = (full_bounds.size.w >= 200);
@@ -1001,7 +1006,7 @@ void horizon_draw_watchface(GContext *ctx, Layer *layer, const HorizonState *sta
                    now_min >= (int)state->weather.sunset_min);
 
   char date_buf[16];
-  strftime(date_buf, sizeof(date_buf), "%a %b %d", t);
+  strftime(date_buf, sizeof(date_buf), "%a %b %d", &now_tm);
 
   char temp_buf[10];
   const char *unit = state->settings.use_celsius ? "C" : "F";
@@ -1028,7 +1033,7 @@ void horizon_draw_watchface(GContext *ctx, Layer *layer, const HorizonState *sta
   graphics_context_set_text_color(ctx, pal.muted);
   if (is_round) {
     char round_date[12];
-    strftime(round_date, sizeof(round_date), "%b %d", t);
+    strftime(round_date, sizeof(round_date), "%b %d", &now_tm);
     char round_top[44];
     snprintf(round_top, sizeof(round_top), "%s · %s · %d%%%s",
              round_date, temp_buf, (int)state->battery.charge_percent, chg);
@@ -1075,7 +1080,7 @@ void horizon_draw_watchface(GContext *ctx, Layer *layer, const HorizonState *sta
   // 2. PRIMARY TIME + CAPSULE SMART PILL
   // ---------------------------------------------------------------------------
   char time_buf[8];
-  strftime(time_buf, sizeof(time_buf), clock_is_24h_style() ? "%H:%M" : "%I:%M", t);
+  strftime(time_buf, sizeof(time_buf), clock_is_24h_style() ? "%H:%M" : "%I:%M", &now_tm);
   const char *time_str = time_buf;
   if (!clock_is_24h_style() && time_buf[0] == '0') {
     time_str = time_buf + 1;
@@ -1107,7 +1112,7 @@ void horizon_draw_watchface(GContext *ctx, Layer *layer, const HorizonState *sta
   // Full-capsule contextual smart pill
   char pill_buf[32];
   bool urgent = false;
-  horizon_state_format_pill(state, t, pill_buf, sizeof(pill_buf), &urgent);
+  horizon_state_format_pill(state, &now_tm, pill_buf, sizeof(pill_buf), &urgent);
 
   int max_pill_w = bounds.size.w - (is_round ? (is_large ? 52 : 34) : 14);
   GSize text_sz = graphics_text_layout_get_content_size(
@@ -1143,7 +1148,7 @@ void horizon_draw_watchface(GContext *ctx, Layer *layer, const HorizonState *sta
   int bottom_margin = is_round ? (is_large ? 46 : 36) : (is_large ? 22 : 19);
   int axis_y = bounds.size.h - bottom_margin;
   int plot_h = axis_y - plot_top;
-  if (plot_h < 22) return;
+  if (plot_w <= 0 || plot_h < 22) return;
 
   bool draw_agenda = (state->mode == HORIZON_MODE_AGENDA);
 #if defined(PBL_HEALTH)
@@ -1157,10 +1162,10 @@ void horizon_draw_watchface(GContext *ctx, Layer *layer, const HorizonState *sta
   if (draw_agenda) {
     int agenda_bottom = bounds.size.h - (is_round ? (is_large ? 32 : 20) : 6);
     prv_draw_agenda_ribbon(ctx, state, &pal, plot_x, plot_w, plot_top, agenda_bottom,
-                           now_min, is_large, is_round);
+                           now_min, is_large, is_round, today);
   } else if (draw_steps) {
     prv_draw_step_pace_ribbon(ctx, state, &pal, plot_x, plot_w, plot_top, axis_y,
-                              t->tm_hour, label_font, is_round);
+                              now_tm.tm_hour, label_font, is_round);
   } else {
     int meta_headroom = is_large ? 18 : 15;
     int arc_top = plot_top + meta_headroom;
@@ -1174,7 +1179,7 @@ void horizon_draw_watchface(GContext *ctx, Layer *layer, const HorizonState *sta
     int label_step_hrs = 3;
 
     if (state->mode == HORIZON_MODE_12H) {
-      int start_h = t->tm_hour - 2;
+      int start_h = now_tm.tm_hour - 2;
       if (start_h < 0) start_h = 0;
       if (start_h > 24) start_h = 24;
       win_start = start_h * 60;
@@ -1185,22 +1190,22 @@ void horizon_draw_watchface(GContext *ctx, Layer *layer, const HorizonState *sta
       win_span = 24 * 60;
       label_step_hrs = 6;
     } else {
-      int start_h = t->tm_hour;
+      int start_h = now_tm.tm_hour;
       win_start = start_h * 60;
       win_span = 6 * 60;
       label_step_hrs = 2;
     }
 
     prv_draw_daylight_glow(ctx, state, &pal, plot_x, plot_w, axis_y, max_arc_h,
-                           win_start, win_span);
+                           win_start, win_span, today);
     prv_draw_precip_wave(ctx, state, &pal, plot_x, plot_w, axis_y, max_wave_h,
-                         win_start, win_span);
+                         win_start, win_span, today);
     prv_draw_solar_arc(ctx, state, &pal, plot_x, plot_w, axis_y, max_arc_h,
                        win_start, win_span, now_min, is_large);
     prv_draw_horizon_meta(ctx, state, &pal, plot_x, plot_w, plot_top,
                           now_min, fresh_weather, show_left_badge, is_round, label_font);
     prv_draw_event_blocks(ctx, state, &pal, plot_x, plot_w, axis_y, block_h,
-                          win_start, win_span, now_min);
+                          win_start, win_span, now_min, today);
     prv_draw_now_cursor(ctx, state, &pal, plot_x, plot_w, arc_top, axis_y, max_arc_h,
                         win_start, win_span, now_min, is_large);
     prv_draw_axis_and_labels(ctx, &pal, plot_x, plot_w, axis_y,
